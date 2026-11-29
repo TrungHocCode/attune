@@ -1,0 +1,128 @@
+# UICraft Registry Theme — Geist Dark (Neutral Monochrome Desktop Standard)
+# Locked Control Spec: h=32 · font=12 · lh=16 · pad=8x8 · r=8 · icon=16 · gap=8
+# Dark-mode state ramp: Default (#18181b) -> Hover (#27272a) -> Pressed (#323238)
+name = "Geist Dark"
+
+[tokens]
+canvas = "#09090b"
+surface = "#0f0f12"
+surface_elevated = "#18181b"
+surface_hover = "#27272a"
+surface_active = "#323238"
+surface_disabled = "#121215"
+border = "#303036"
+border_hover = "#52525b"
+border_active = "#63636e"
+border_strong = "#3f3f46"
+border_disabled = "#222226"
+fg = "#fafafa"
+fg_muted = "#a1a1aa"
+fg_disabled = "#71717a"
+primary_bg = "#fafafa"
+primary_fg = "#09090b"
+primary_hover = "#e4e4e7"
+accent = "#3b82f6"
+success = "#22c55e"
+warning = "#f59e0b"
+danger = "#ef4444"
+ring = "#38bdf8"
+ctrl_height = 32
+font_size = 12
+line_height = 16
+pad_y = 8
+pad_x = 8
+icon_size = 16
+gap = 8
+radius_card = 12
+radius_ctrl = 8
+
+[parts.card.base]
+bg = "$surface"
+border_width = 1
+border_color = "$border"
+radius = "$radius_card"
+
+[parts.button.base]
+bg = "$surface_elevated"
+border_width = 1
+border_color = "$border"
+radius = "$radius_ctrl"
+text_color = "$fg"
+font_size = 12
+font_bold = false
+text_align = "center"
+
+[parts.button.when.hover]
+bg = "$surface_hover"
+border_color = "$border_hover"
+
+[parts.button.when.pressed]
+bg = "$surface_active"
+border_color = "$border_active"
+
+[parts.button.when.disabled]
+bg = "$surface_disabled"
+border_color = "$border_disabled"
+text_color = "$fg_disabled"
+
+[parts.button.when.focus-visible]
+border_color = "$border_hover"
+focus_ring_width = 2
+focus_ring_offset = 2
+focus_ring_color = "$ring"
+
+[parts.input.base]
+bg = "$surface_elevated"
+border_width = 1
+border_color = "$border"
+radius = "$radius_ctrl"
+text_color = "$fg"
+font_size = 12
+text_align = "left"
+clip_rounded = true
+
+[parts.input.when.hover]
+border_color = "$border_hover"
+
+[parts.input.when.focus-visible]
+border_color = "$ring"
+focus_ring_width = 2
+focus_ring_offset = 2
+focus_ring_color = "$ring"
+
+[parts.switch.base]
+bg = "$surface_elevated"
+border_width = 1
+border_color = "$border"
+radius = "$radius_ctrl"
+text_color = "$fg_muted"
+font_size = 12
+font_bold = false
+
+[parts.switch.when.hover]
+bg = "$surface_hover"
+border_color = "$border_hover"
+
+[parts.switch.when.pressed]
+bg = "$surface_active"
+border_color = "$border_active"
+
+[parts.switch.when.checked]
+bg = "$surface_active"
+border_color = "$border_active"
+text_color = "$fg"
+
+[parts.switch.when.focus-visible]
+focus_ring_width = 2
+focus_ring_offset = 2
+focus_ring_color = "$ring"
+
+[parts.dialog.base]
+bg = "$surface"
+border_width = 1
+border_color = "$border_strong"
+radius = "$radius_card"
+shadow_blur = 24
+shadow_x = 0
+shadow_y = 8
+shadow_color = "#00000099"

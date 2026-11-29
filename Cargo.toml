@@ -10,6 +10,7 @@ members = [
     "crates/attune-serve",
     "crates/attune-cli",
 ]
+exclude = ["crates/attune-gui"]
 resolver = "2"
 
 # Single version source: every attune-* crate inherits this, so

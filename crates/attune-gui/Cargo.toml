@@ -1,0 +1,31 @@
+[package]
+name = "attune-gui"
+version = "0.6.0"
+edition = "2024"
+description = "Native desktop GUI for attune built with UICraft"
+license = "MIT"
+publish = false
+
+[dependencies]
+uicraft = { path = "../../../ui/crates/uicraft", features = ["native-dialogs"] }
+
+attune-hal = { path = "../attune-hal" }
+attune-fetch = { path = "../attune-fetch" }
+attune-bench = { path = "../attune-bench" }
+attune-estimate = { path = "../attune-estimate" }
+attune-tune = { path = "../attune-tune" }
+attune-profile = { path = "../attune-profile" }
+attune-backend = { path = "../attune-backend" }
+attune-serve = { path = "../attune-serve" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.attune-bench]
+opt-level = 3
+
+[profile.test.package.attune-bench]
+opt-level = 3
