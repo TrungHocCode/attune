@@ -298,6 +298,7 @@ mod tests {
             cpu_avg_pct: 10.0,
             power_avg_watts: None,
             elapsed_ms: 500.0,
+            compute_buffer_bytes: None,
         });
         let report = TuneReport::new(
             "135M",
