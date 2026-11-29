@@ -175,6 +175,11 @@ pub struct KvLayerMix {
 /// layers. `thinkingmachines/Inkling-2-Mini` is the reference shape: 24 stored
 /// layers = prelude 0-5 (1 pass) + core 6-17 (3 passes) + coda 18-23 (1 pass),
 /// i.e. 48 layer applications, but the same 24 layers of weights.
+///
+/// Only the cache is scaled here. Decode also re-reads the core's weights and
+/// prefill repeats its FLOPs on every pass; the roofline does not model that
+/// yet, so a loop model's decode and TTFT predictions are low by roughly the
+/// core share × (passes − 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KvLoop {
     /// Total applications of a core layer (2 or more; 1 is "no loop").
