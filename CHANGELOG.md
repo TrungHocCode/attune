@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+Serving accuracy batch: a CPU project served with a GPU llama.cpp build from `PATH`, tuning ignored thread count, `--verify` skipped GPU configs, the balanced objective buried throughput, and chat never reported how real speed compared to the prediction.
+
+### Fixed
+- **CPU serve no longer inherits a GPU llama.cpp build from `PATH`.** `serve`/`run` now swap a PATH GPU build for the managed CPU build and warn; on the reference machine Qwen3 4B CPU decode went from 4.9 to 11.6 tok/s against a 10.9 tok/s `llama-bench` baseline (#142). `tune --verify` prefers the managed CPU `llama-cli` for CPU candidates for the same reason.
+- **CPU tuning is thread-aware.** The estimate discounts E cores (`P = logical − physical`, `E = physical − P`, weight 0.6) and scales prefill linearly and decode by `sqrt` of the thread ratio, so half-thread configs no longer tie the full-core default (#9).
+- **`tune --verify` measures GPU candidates** with the installed GPU `llama-cli` (Vulkan/CUDA) and `-ngl`/`-dev`, keeping `--top-k`; a broken GPU build warns and falls back to the estimate instead of failing the tune (#10).
+- **Balanced objective weighs throughput again.** References are now 50 tok/s and 10 s instead of 1000/1000, which made CPU latency ~500x heavier than decode (#11).
+- **Chat reports predicted vs measured speed.** `run`/`serve` persist an additive `measured_performance` block from the proxy metrics snapshot and print `predicted X vs measured Y tok/s`; old profiles parse unchanged (#12, #146).
+
 ## [0.7.1] - 2026-11-29
 
 Patch release after M7: the GPU split now offloads the output layer, `estimate` understands LFM2 and hybrid KV caches, and the proof rerun re-validates the M7 numbers.
