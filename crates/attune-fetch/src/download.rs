@@ -14,6 +14,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// resumable `.part` file is kept, so a retry continues where it stopped.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const CHUNK: usize = 64 * 1024;
+/// Upper bound for a small text document (catalog JSON). A larger body is a
+/// misconfigured URL or a hostile server, never a catalog we can use.
+const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One pinned file: where it comes from, where it goes, and what it must be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,13 +159,39 @@ pub fn fetch_text(url: &str, policy: &HostPolicy, timeout: Duration) -> Result<S
             detail: format!("HTTP {status}"),
         });
     }
+    if let Some(len) = response
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        if len > MAX_TEXT_BYTES {
+            return Err(FetchError::Http {
+                url: url.to_string(),
+                detail: format!("body too large: {len} bytes (limit {MAX_TEXT_BYTES})"),
+            });
+        }
+    }
+
+    let mut text = String::new();
     response
         .into_body()
-        .read_to_string()
+        .into_reader()
+        // Read one byte past the cap so a body that lies about (or omits) its
+        // Content-Length is rejected rather than silently truncated.
+        .take(MAX_TEXT_BYTES + 1)
+        .read_to_string(&mut text)
         .map_err(|err| FetchError::Http {
             url: url.to_string(),
             detail: err.to_string(),
-        })
+        })?;
+    if text.len() as u64 > MAX_TEXT_BYTES {
+        return Err(FetchError::Http {
+            url: url.to_string(),
+            detail: format!("body exceeds the {MAX_TEXT_BYTES}-byte text limit"),
+        });
+    }
+    Ok(text)
 }
 
 /// The first `len` bytes of `url` (HTTP Range; a server that ignores Range
@@ -370,6 +399,41 @@ mod tests {
         assert!(
             part_path(&dest).exists(),
             "the resumable .part file must survive a stall"
+        );
+    }
+
+    #[test]
+    fn oversized_text_response_is_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind text server");
+        let url = format!(
+            "http://{}/catalog.json",
+            listener.local_addr().expect("addr")
+        );
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut head = [0_u8; 1024];
+            let _ = stream.read(&mut head);
+            let oversized = MAX_TEXT_BYTES + 1;
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {oversized}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            let _ = stream.flush();
+        });
+
+        let err = fetch_text(
+            &url,
+            &HostPolicy::allow_local_for_tests(),
+            Duration::from_secs(2),
+        )
+        .expect_err("a text document over the cap must fail");
+        assert!(
+            matches!(&err, FetchError::Http { detail, .. } if detail.contains("too large")),
+            "{err}"
         );
     }
 
