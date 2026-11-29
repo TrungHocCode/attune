@@ -2,7 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.7.1] - 2026-11-29
+
+Patch release after M7: the GPU split now offloads the output layer, `estimate` understands LFM2 and hybrid KV caches, and the proof rerun re-validates the M7 numbers.
+
+### Fixed
+- **GPU split offloads the output layer.** `tune --device gpu` and the exported profiles now use `-ngl n_layers + 1` instead of capping at `n_layers`, and the split model counts the output layer in its denominator. On the reference machine this is +20.5% decode on Qwen3 4B (49.1 → 59.2 tok/s) and +23.1% on Qwen3 8B (27.2 → 33.5 tok/s) (#150).
+- **`tune` keys local GGUF profiles by file path**, so two models with the same file name no longer share one profile (#150).
+- **LFM2 configs load** (`block_ff_dim` and friends) and the KV cache is sized from the attention layers only, so hybrid models no longer reserve a full-size KV cache (#151).
+- **`estimate` resolves models and defaults like `tune`:** catalog ids, GGUF paths, context and quant defaults now behave the same in both commands (#147).
+- **`serve` is confined to loopback and the model directory:** profile downloads land only under `<home>/models/<owner>/<repo>/`, `--host` must be loopback, host checks reject `\` and stop at `/?#`, a stalled download fails after 60 s, and the proxy caps bodies at 32 MiB and rejects non-loopback `Host` headers when no API key is set (DNS rebinding) (#148).
+
+### Docs
+- README, catalog, SECURITY and the design specs updated after M7 (#144).
+- AMD support status, privacy notes and model-license notes (#152).
+
+### Benchmarks
+- Proof rerun 2026-11-29 (post-#150) on the reference RTX 4050 Laptop: dense models reproduce M7 within run noise (4B 59.2 vs 61.5, 8B 33.5 vs 34.6 tok/s), the 14B split is 1.60× llama.cpp auto-fit (7.84 vs 4.91 tok/s), and the CPU 4B is 11.49 tok/s. Full table: [docs/benchmark-methodology.md](docs/benchmark-methodology.md#proof-rerun-2026-11-29-post-150).
+
+### Changed
+- Dependency patches: `ureq` 3.5.2, `anyhow` 1.0.105, and `amannn/action-semantic-pull-request` 6.1.4.
+
+### Known issues
+- CPU decode through `serve`/`run` on Windows is still about 2× below `llama-bench` (#142).
+- The uncalibrated 8B GPU TTFT is +17.4% (predicted 559 ms, measured 476 ms); decode stays within 8.2%.
+- MoE models are still estimated as dense, so they are never recommended (V2 scope).
 
 ## [0.7.0] - 2026-11-28
 

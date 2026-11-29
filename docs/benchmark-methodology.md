@@ -455,3 +455,92 @@ Auto-fit means `llama-server` defaults: `-ngl auto --fit on` and 4 slots. A chos
 - Decode speed versus layers on the GPU is close to linear in bytes (8B: 22.2 → 34.6 tok/s from 32 → 37 layers). That supports the planned `t ≈ bytes_gpu/BW_vram + bytes_cpu/BW_ram` model.
 
 **Full offload compared with the CPU** (4B: 61 vs 12.6 tok/s; 8B: 34.6 vs 6.5): 4.9–5.3× decode and 25–35× prefill.
+
+### Proof rerun 2026-11-29 (post-#150)
+
+This rerun re-validates M7 after two fixes: #150 makes `tune` offload the
+output layer too (`-ngl n_layers + 1`, so the split denominator is
+`n_layers + 1`), and #151 sizes the KV cache by attention layers for hybrid
+models. Dense models must reproduce the M7 numbers within run noise, and the
+`-ngl` change must show up as a decode win, not a regression.
+
+**Conditions:** Windows 11, Core 5 210H, RTX 4050 Laptop 6 GB (driver 561.00),
+15.6 GB RAM, AC power, Balanced plan, Edge/Claude/agent sessions open but idle
+(CPU 8–17%). llama.cpp b11804 (`c7fc50941`), Vulkan with `-dev Vulkan1`;
+attune `5657a62` (0.7.1 code; #152 after it is docs-only). Recorded runs had
+5.8–8.9 GB RAM and 5.8–5.9 GB VRAM free at 52 °C. An earlier pass started at
+3.3–3.9 GB RAM free and read 10.4 tok/s CPU / 53.9 tok/s GPU; those numbers
+were discarded and re-run once the machine was quiet. That is why a 4 GB
+free-RAM guard matters: the same `llama-bench` command moved 56.4 → 59.2 tok/s
+between the two states.
+
+**Ground truth:** `llama-bench -p 512 -n 128 -r 5 -fa on -dev Vulkan1` with
+`-ngl 99` (4B/8B full offload), `-ngl 30` (attune's 14B split, 30/49), or
+`-ngl 0 -t 8` (CPU). TTFT is `512 / pp512`. Predictions are the config
+`tune --device gpu` exports (or `estimate` for the CPU row) from the same
+session; probe bandwidth (32.7–36.5 GB/s) moves decode a few percent.
+
+**Table 1. Uncalibrated prediction vs `llama-bench`**
+
+| Model | Offload | Predicted decode | Measured decode | Error | Predicted TTFT | Measured TTFT | Error |
+|---|---|---|---|---|---|---|---|
+| Qwen3 4B Q4_K_M | 37/37 | 63.2 | 59.15 ± 0.77 | +6.8% | 274.6 ms | 258.8 ms | +6.1% |
+| Qwen3 8B Q4_K_M | 37/37 | 30.7 | 33.47 ± 0.19 | −8.2% | 559.2 ms | 476.3 ms | +17.4% |
+| Qwen2.5 14B Q4_K_M | 30/49 | 7.6 | 7.84 ± 0.10 | −3.1% | 1298.7 ms | 1481.9 ms | −12.4% |
+| Qwen3 4B, CPU (`-t 8`) | 0/37 | 12.65 | 11.49 ± 1.00 | +10.1% | 6538 ms | 6464 ms | +1.1% |
+
+Decode error is inside M3's uncalibrated (< 25%) bar in every row. The
+8B prefill is the weak spot (+17.4%); the other three are +6.1%, −12.4% and
++1.1%. The 14B row is the profile attune actually picks (f16 KV, ctx 2048):
+`tune` also ranks 31/49 with q8_0 KV slightly higher on predicted decode
+(7.9 vs 7.6), but the balanced objective prefers f16 KV.
+
+**Table 2. attune's own e2e and calibration** (`bench --device gpu`, llama-cli)
+
+| Model | e2e runs (decode tok/s) | Median | Fit run | η_mem | η_comp | Held-out decode error | Held-out TTFT error |
+|---|---|---|---|---|---|---|---|
+| 4B | 53.89, 52.45, 53.48, 53.13, 52.92 | 53.13 | run 1 | 1.034 | 0.784 | +1.4% (+0.8% to +2.8%) | +15.8% (+1.9% to +18.6%) |
+| 8B | 30.12, 31.10, 31.44, 31.22 | 31.22 | run 1 | 1.016 | 0.964 | −3.5% (−4.2% to −3.2%) | +14.5% (+13.6% to +16.2%) |
+
+The e2e path is 7–10% below `llama-bench`, as in M3/M7 (llama-cli vs
+llama-bench). Decode calibration is tight; TTFT sits at the M3 bar because the
+fit run was the slowest of its set in both cases (350 vs 296–344 ms across five
+4B runs; 580 vs 499–511 ms across four 8B runs). Fitting on a warm run (run 3)
+instead puts the 4B at
+−6.7% (−14.1% to +1.9%) and the 8B at −2.3% (−14.0% to −1.5%) on TTFT; η_mem is
+unchanged (1.034 / 1.016), so the drift is GPU clock warm-up, not the model.
+CPU 4B e2e: 12.52 tok/s and 5903.8 ms TTFT; calibrated against that run the
+CPU path gives η_mem 0.89, η_comp 1.12.
+
+**Table 3. #150: the output layer on the GPU**
+
+| Model | `-ngl 36` (output on CPU) | `-ngl 99` (output on GPU) | Gain |
+|---|---|---|---|
+| Qwen3 4B | 49.08 ± 1.23 | 59.15 ± 0.77 | +20.5% |
+| Qwen3 8B | 27.18 ± 0.29 | 33.47 ± 0.19 | +23.1% |
+
+This is the change attune now exports (37/37, 36 blocks plus the output layer,
+instead of 36/36), and it is a decode win, not a regression.
+
+**Table 4. Parity with the M7 spike**
+
+| Model | M7 (2026-11-28) | This rerun | Δ |
+|---|---|---|---|
+| Qwen3 4B full | 61.5 | 59.15 | −3.8% |
+| Qwen3 8B full | 34.6 | 33.47 | −3.3% |
+| Qwen2.5 14B split | 7.2 (29/48) | 7.84 (30/49) | +8.9% |
+| Qwen3 4B CPU | 12.6 | 11.49 | −8.8% (M4 range 10.7–11.4) |
+
+Dense estimates are unchanged by #151 (4B 63.2 and 8B 30.7 as in M7; the 14B
+moves 7.0 → 7.6 because the chosen split grew from 29 to 30 of 49 layers). The
+3–4% GPU deltas are session noise — `llama-bench`'s own spread is 0.2–1.2, and
+the same 4B command read 56.4 and 59.2 tok/s in the two memory states above.
+The CPU number is inside the M4 10.7–11.4 range. No regression is
+attributable to #150 or #151.
+
+**14B split against llama.cpp auto-fit:** auto-fit (`llama-server` defaults,
+`-ngl auto --fit on`, 4 slots, 1024-token slots after fit) measured
+4.91 tok/s; attune's 30/49 profile measured 7.84 tok/s, **1.60×**. M7 was
+4.9 vs 7.2–7.4, 1.5×.
+
+Raw per-run JSON/logs are kept outside the repo.
