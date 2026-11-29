@@ -28,9 +28,11 @@ pub use calibrate::{
 };
 pub use error::EstimateError;
 pub use gpu::{
-    default_compute_buffer_bytes, gpu_bandwidth_gbps, host_resident_bytes, max_gpu_layers,
-    offload_layers, predict_split_decode_tps, vram_needed_bytes, SplitInputs,
-    GPU_DECODE_EFFICIENCY, GPU_RESIDENT_WEIGHT_FRACTION, VRAM_SAFETY_MARGIN_BYTES,
+    compute_buffer_bytes, default_compute_buffer_bytes, gpu_bandwidth_gbps, host_resident_bytes,
+    max_gpu_layers, offload_layers, predict_split_decode_tps, vram_needed_bytes,
+    ComputeBufferSource, SplitInputs, VramFit, COMPUTE_BUFFER_BASE_MIB,
+    COMPUTE_BUFFER_PER_TOKEN_MIB, GPU_DECODE_EFFICIENCY, GPU_RESIDENT_WEIGHT_FRACTION,
+    VRAM_SAFETY_MARGIN_BYTES,
 };
 pub use model::{
     cache_is_fresh, cache_path, fetch_config, is_gguf_file, is_hf_id, kv_bytes_per_token,
@@ -44,7 +46,7 @@ pub use model::{
 pub use prefill::{predict_prefill_ms, predict_prefill_ms_quant};
 pub use report::{
     interval, spread_pct_from_stats, Bottleneck, CalibrationReport, Confidence, EstimateInputs,
-    EstimateReport, MultiEstimateReport, RamFit,
+    EstimateReport, GpuPlanInfo, MultiEstimateReport, RamFit,
 };
 pub use roofline::{
     predict_decode_tps, predict_decode_tps_from_bytes, predict_decode_tps_with_kv, HwInputs,
