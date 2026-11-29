@@ -587,10 +587,11 @@ SHA-256 matched the release API digest (Windows CPU 25,413,690 B, Vulkan
 Vulkan 37,393,784 B, CUDA 227,455,911 B + cudart 594,379,775 B).
 
 **The proof table was not rerun.** The mandatory quiet guard (RAM free > 4 GB,
-VRAM free > 5 GB) did not hold: with VALORANT, Edge and several agent sessions
-open, the machine reported **1.8 GB RAM available and 4.8 GB VRAM free** at
-50–56 °C. The same guard is why the 2026-11-29 proof rerun discarded an
-earlier pass; running under it would produce numbers that must be thrown away.
+VRAM free > 5 GB) did not hold: with VALORANT (PID 10092, ~1.1 GB VRAM),
+Edge and several agent sessions open, the machine reported **1.8–4.9 GB RAM
+available and 4.83 GB VRAM free** at 50–56 °C. The 8B full-offload row alone
+needs about 5.4 GB VRAM, so it could not run at all; that is the same guard
+that made the 2026-11-29 proof rerun discard an earlier pass.
 
 What was verified instead: `llama-bench --version` reports `1.1.0-dev
 (build 12845, commit b80ec40d0)` for the pinned CPU and Vulkan builds, and a
