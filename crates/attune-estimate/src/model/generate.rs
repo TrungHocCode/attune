@@ -365,7 +365,7 @@ mod tests {
     fn config() -> GenConfig {
         GenConfig {
             llama_cpp: LlamaPin {
-                tag: "b11804".to_string(),
+                tag: "b12845".to_string(),
                 assets: Vec::new(),
             },
             max_params: 70_000_000_000,
@@ -518,6 +518,7 @@ mod tests {
                     n_layer: 36,
                     n_kv_heads: 8,
                     head_dim: 128,
+                    kv_layers: None,
                 },
                 ctx: 40_960,
                 active_params: None,
@@ -605,12 +606,12 @@ mod tests {
         let sha = "d".repeat(64);
         let text = format!(
             r#"{{
-              "llama_cpp": {{ "tag": "b11804", "assets": [
+              "llama_cpp": {{ "tag": "b12845", "assets": [
                 {{ "os": "windows", "arch": "x86_64", "variant": "cuda12",
-                  "url": "https://github.com/ggml-org/llama.cpp/releases/download/b11804/llama-win-cuda.zip",
+                  "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-win-cuda.zip",
                   "size": 10, "sha256": "{sha}", "min_driver": "551.61" }},
                 {{ "os": "linux", "arch": "x86_64", "variant": "vulkan",
-                  "url": "https://github.com/ggml-org/llama.cpp/releases/download/b11804/llama-linux-vulkan.tar.gz",
+                  "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-linux-vulkan.tar.gz",
                   "size": 20, "sha256": "{sha}" }}
               ] }},
               "max_params": 1, "quants": ["q4_k_m"],

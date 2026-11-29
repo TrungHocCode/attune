@@ -74,6 +74,7 @@ fn header_facts(url: &str, policy: &HostPolicy) -> Result<HeaderFacts> {
             n_layer: arch.n_layer,
             n_kv_heads: arch.n_kv_heads,
             head_dim: arch.head_dim,
+            kv_layers: arch.kv_layers,
         },
         ctx: ctx.unwrap_or(4096),
         active_params,

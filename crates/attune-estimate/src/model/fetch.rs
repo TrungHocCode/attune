@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::catalog::{ModelEntry, MODEL_CATALOG};
-use super::{Arch, KvLayerMix};
+use super::{Arch, KvLayerMix, KvLoop};
 use crate::EstimateError;
 
 /// Timeout for the whole ~2 KiB config request.
@@ -183,7 +183,16 @@ pub fn fetch_config(hf_id: &str) -> Result<String, EstimateError> {
 /// `num_attention_heads`). `head_dim` is preferred when the config publishes
 /// it (Qwen3 does; `hidden_size / num_attention_heads` would be wrong there).
 pub fn parse_config_json(text: &str) -> Result<FetchedConfig, EstimateError> {
-    let raw: RawConfig = serde_json::from_str(text)
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|err| EstimateError::InvalidConfig(format!("config.json is not valid: {err}")))?;
+    // Multimodal configs (Inkling-2, Qwen-VL, …) keep the language tower's
+    // hyper-parameters under `text_config`; the vision/audio towers are not
+    // part of a text decode estimate.
+    let language = value
+        .get("text_config")
+        .filter(|config| config.is_object())
+        .unwrap_or(&value);
+    let raw: RawConfig = serde_json::from_value(language.clone())
         .map_err(|err| EstimateError::InvalidConfig(format!("config.json is not valid: {err}")))?;
 
     if raw.hidden_size == 0 {
@@ -363,53 +372,123 @@ impl RawConfig {
     }
 }
 
-/// Recover the hybrid layer mix from the two shapes Hugging Face uses.
+/// Recover the hybrid layer mix from the shapes Hugging Face uses.
 ///
 /// - `layer_types` (transformers-style): one label per layer. `full_attention`
 ///   and `sliding_attention` are counted directly; anything else (`conv`,
 ///   `linear_attention`, …) keeps no growing KV cache.
 /// - `full_attn_idxs` (LFM2): indices of full-attention layers; every other
 ///   layer is a convolution block.
+/// - `local_layer_ids` (Inkling-2): indices of sliding-window layers; every
+///   other layer is full attention.
 ///
 /// A list whose length contradicts `num_hidden_layers` is ignored rather than
-/// mis-scaling the cache. `None` keeps the dense assumption.
+/// mis-scaling the cache. `None` keeps the dense assumption. A `loop_config`
+/// then marks the re-used core: each extra pass keeps its own KV cache, so it
+/// multiplies KV bytes, never the stored weights.
 fn kv_layers_from_config(raw: &RawConfig) -> Option<KvLayerMix> {
-    if let Some(types) = raw.layer_types.as_deref() {
-        let total = u32::try_from(types.len()).ok()?;
-        if total == 0 || total != raw.num_hidden_layers {
-            return None;
-        }
-        let mut mix = KvLayerMix {
-            full: 0,
+    let kinds = layer_kinds_from_config(raw);
+    let mut mix = match kinds.as_ref() {
+        Some(kinds) => KvLayerMix {
+            full: u32::try_from(kinds.iter().filter(|k| **k == LayerKind::Full).count()).ok()?,
+            sliding: u32::try_from(kinds.iter().filter(|k| **k == LayerKind::Sliding).count())
+                .ok()?,
+            conv: u32::try_from(kinds.iter().filter(|k| **k == LayerKind::Conv).count()).ok()?,
+            loops: None,
+        },
+        // A loop config without a per-layer schedule still re-runs an all-full
+        // core; keep the default "every layer is full" shape.
+        None if raw.loop_config.is_some() => KvLayerMix {
+            full: raw.num_hidden_layers,
             sliding: 0,
             conv: 0,
-        };
-        for kind in types {
-            let kind = kind.to_ascii_lowercase();
-            if kind.contains("full") {
-                mix.full += 1;
-            } else if kind.contains("sliding") {
-                mix.sliding += 1;
-            } else {
-                mix.conv += 1;
-            }
+            loops: None,
+        },
+        None => return None,
+    };
+
+    if let Some(loops) = loop_from_config(raw, kinds.as_deref()) {
+        mix.loops = Some(loops);
+    }
+    (!mix.is_dense()).then_some(mix)
+}
+
+/// Per-layer attention kinds from the first schedule the config publishes.
+fn layer_kinds_from_config(raw: &RawConfig) -> Option<Vec<LayerKind>> {
+    if let Some(types) = raw.layer_types.as_deref() {
+        if types.is_empty() || types.len() != raw.num_hidden_layers as usize {
+            return None;
         }
-        return (!mix.is_dense()).then_some(mix);
+        return Some(
+            types
+                .iter()
+                .map(|kind| {
+                    let kind = kind.to_ascii_lowercase();
+                    if kind.contains("full") {
+                        LayerKind::Full
+                    } else if kind.contains("sliding") {
+                        LayerKind::Sliding
+                    } else {
+                        LayerKind::Conv
+                    }
+                })
+                .collect(),
+        );
     }
 
     if let Some(indices) = raw.full_attn_idxs.as_deref() {
-        let full = u32::try_from(indices.len()).ok()?;
-        if full == 0 || full > raw.num_hidden_layers {
+        let full = indices.len();
+        if full == 0 || full > raw.num_hidden_layers as usize {
             return None;
         }
-        return Some(KvLayerMix {
-            full,
-            sliding: 0,
-            conv: raw.num_hidden_layers - full,
-        });
+        let mut kinds = vec![LayerKind::Conv; raw.num_hidden_layers as usize];
+        for &index in indices {
+            *kinds.get_mut(index as usize)? = LayerKind::Full;
+        }
+        return Some(kinds);
     }
 
-    None
+    let indices = raw.local_layer_ids.as_deref()?;
+    if indices.is_empty() || indices.len() > raw.num_hidden_layers as usize {
+        return None;
+    }
+    let mut kinds = vec![LayerKind::Full; raw.num_hidden_layers as usize];
+    for &index in indices {
+        *kinds.get_mut(index as usize)? = LayerKind::Sliding;
+    }
+    Some(kinds)
+}
+
+/// Loop core from `loop_config`, validated against the stored layer count.
+fn loop_from_config(raw: &RawConfig, kinds: Option<&[LayerKind]>) -> Option<KvLoop> {
+    let config = raw.loop_config.as_ref()?;
+    let start = config.core_start as usize;
+    let end = config.core_end as usize;
+    // A variable loop can stop early per token; the reservation is its
+    // declared maximum, which is the safe direction for a fit check.
+    let passes = config.num_passes;
+    if passes < 2 || start >= end || end > raw.num_hidden_layers as usize {
+        return None;
+    }
+    let mut core = (0u32, 0u32, 0u32);
+    match kinds {
+        Some(kinds) => {
+            for kind in kinds.get(start..end)? {
+                match kind {
+                    LayerKind::Full => core.0 += 1,
+                    LayerKind::Sliding => core.1 += 1,
+                    LayerKind::Conv => core.2 += 1,
+                }
+            }
+        }
+        None => core.0 = u32::try_from(end - start).ok()?,
+    }
+    Some(KvLoop {
+        passes,
+        full: core.0,
+        sliding: core.1,
+        conv: core.2,
+    })
 }
 
 /// Read the cache, returning `None` for a missing, unreadable or corrupt file.
@@ -674,6 +753,36 @@ struct RawConfig {
     /// Layer indices that keep a dense MLP inside an otherwise sparse stack.
     #[serde(default)]
     mlp_only_layers: Option<Vec<u32>>,
+    /// Inkling-2-style hybrid schedule: indices of the sliding-window layers
+    /// (the complement are full-attention layers).
+    #[serde(default)]
+    local_layer_ids: Option<Vec<u32>>,
+    /// Loop transformers (Inkling-2): the shared core and its pass count.
+    #[serde(default)]
+    loop_config: Option<LoopConfig>,
+}
+
+/// `text_config.loop_config` for Inkling-2-style loop transformers.
+#[derive(Debug, serde::Deserialize)]
+struct LoopConfig {
+    /// First stored layer of the re-used core (inclusive).
+    core_start: u32,
+    /// One past the last stored layer of the re-used core.
+    core_end: u32,
+    /// Total applications of every core layer (2 or more).
+    ///
+    /// Inkling-2 also publishes `is_varloop`; a variable loop can stop early
+    /// per token, and `num_passes` is still its declared maximum, which is the
+    /// safe reservation for a fit check.
+    num_passes: u32,
+}
+
+/// One stored layer's attention kind from a `config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerKind {
+    Full,
+    Sliding,
+    Conv,
 }
 
 #[cfg(test)]
@@ -739,6 +848,7 @@ mod tests {
                 full: 6,
                 sliding: 0,
                 conv: 10,
+                loops: None,
             })
         );
         let hybrid = crate::model::kv_bytes_per_token(&config.arch());
@@ -771,6 +881,7 @@ mod tests {
                 full: 6,
                 sliding: 5,
                 conv: 13,
+                loops: None,
             })
         );
 
@@ -779,6 +890,92 @@ mod tests {
         // 6 + 5 × 0.25 = 7.25 effective layers out of 24.
         assert!((hybrid - dense * 7.25 / 24.0).abs() < 1e-9);
         assert!(hybrid < dense * 0.35, "hybrid {hybrid} vs dense {dense}");
+    }
+
+    /// Trimmed from `thinkingmachines/Inkling-2-Mini` config.json (fetched
+    /// 2026-11-29): the language tower lives under `text_config`, the hybrid
+    /// schedule in `local_layer_ids` (missing indices are full attention) and
+    /// the re-used core in `loop_config`.
+    const INKLING2_MINI: &str = r#"{
+        "architectures": ["Inkling2LoopForConditionalGeneration"],
+        "model_type": "inkling2_loop",
+        "text_config": {
+            "hidden_size": 2304,
+            "num_hidden_layers": 24,
+            "vocab_size": 201024,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "sliding_window_size": 1024,
+            "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
+            "n_routed_experts": 128,
+            "num_experts_per_tok": 8,
+            "intermediate_size": 1152,
+            "loop_config": {
+                "core_start": 6,
+                "core_end": 18,
+                "num_passes": 3,
+                "gate_rank": 64,
+                "is_varloop": false
+            }
+        }
+    }"#;
+
+    #[test]
+    fn inkling2_mini_config_sizes_the_loop_core() {
+        let config = parse_config_json(INKLING2_MINI).expect("Inkling-2-Mini config");
+        assert_eq!(config.n_layer, 24);
+        assert_eq!(config.n_kv_heads, 8);
+        assert_eq!(config.head_dim, 128);
+        // `text_config` has no `max_position_embeddings`; the tokenizer's
+        // `model_max_length` is not a KV-cache promise.
+        assert_eq!(config.ctx_default, 0);
+
+        let mix = config.kv_layers.expect("loop mix");
+        // One full layer every 6 stored layers: 5, 11, 17 and 23.
+        assert_eq!((mix.full, mix.sliding, mix.conv), (4, 20, 0));
+        let loops = mix.loops.expect("loop core 6..18");
+        assert_eq!((loops.passes, loops.full, loops.sliding), (3, 2, 10));
+        // 24 stored layers, 12 of them three times = 48 KV applications.
+        assert_eq!(mix.applications(), 48);
+
+        let arch = config.arch();
+        assert_eq!(
+            crate::model::kv_bytes_per_token(&arch),
+            2.0 * 18.0 * 8.0 * 128.0 * 2.0
+        );
+        // The stored (shared) weights stay a 24-layer footprint. The full
+        // 128-expert MoE must still fit in RAM/VRAM: active < total.
+        let active = config.active_params.expect("MoE active count");
+        assert!(active < config.params, "{active} vs {}", config.params);
+    }
+
+    #[test]
+    fn all_sliding_local_layer_ids_keep_the_hybrid_mix() {
+        let text = r#"{
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "vocab_size": 32000,
+            "num_attention_heads": 8,
+            "num_hidden_layers": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "local_layer_ids": [0, 1, 2, 3]
+        }"#;
+        let config = parse_config_json(text).expect("all-sliding config");
+        assert_eq!(
+            config.kv_layers,
+            Some(KvLayerMix {
+                full: 0,
+                sliding: 4,
+                conv: 0,
+                loops: None,
+            })
+        );
+        assert_eq!(
+            crate::model::kv_bytes_per_token(&config.arch()),
+            2.0 * 1.0 * 2.0 * 64.0 * 2.0
+        );
     }
 
     #[test]

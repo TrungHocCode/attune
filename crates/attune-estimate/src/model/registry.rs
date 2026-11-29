@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Arch, EstimateError, Quant};
+use crate::{Arch, EstimateError, KvLayerMix, Quant};
 
 /// The only schema this build understands.
 pub const SCHEMA: &str = "attune-catalog/1";
@@ -24,6 +24,7 @@ pub const TRUSTED_PUBLISHERS: &[&str] = &[
     "ggml-org",
     "bartowski",
     "unsloth",
+    "thinkingmachines",
 ];
 
 /// Only llama.cpp builds from the official release feed may be installed.
@@ -109,6 +110,11 @@ pub struct CatalogArch {
     pub n_layer: u32,
     pub n_kv_heads: u32,
     pub head_dim: u32,
+    /// Hybrid/loop layer mix read from the same header. Absent in catalogs
+    /// generated before this field existed, which then keep the dense
+    /// "every stored layer is full attention" assumption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_layers: Option<KvLayerMix>,
 }
 
 impl CatalogArch {
@@ -119,8 +125,7 @@ impl CatalogArch {
             n_layer: self.n_layer,
             n_kv_heads: self.n_kv_heads,
             head_dim: self.head_dim,
-            // The catalog does not carry hybrid layer information yet.
-            kv_layers: None,
+            kv_layers: self.kv_layers,
         }
     }
 }
@@ -500,9 +505,9 @@ mod tests {
         format!(
             r#"{{
               "schema": "{schema}", "generated_at": "2026-11-26T03:00:00Z",
-              "llama_cpp": {{ "tag": "b11804", "assets": [
+              "llama_cpp": {{ "tag": "b12845", "assets": [
                 {{ "os": "windows", "arch": "x86_64", "variant": "cpu",
-                  "url": "https://github.com/ggml-org/llama.cpp/releases/download/b11804/llama-b11804-bin-win-cpu-x64.zip",
+                  "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-b12845-bin-win-cpu-x64.zip",
                   "size": 12345678, "sha256": "{SHA_B}" }} ] }},
               "models": [{}]
             }}"#,
@@ -514,7 +519,7 @@ mod tests {
     fn parses_the_spec_example() {
         let text = catalog(SCHEMA, &[model("qwen3-4b-instruct-2507", SHA_A)]);
         let parsed = parse_catalog(&text).expect("parse");
-        assert_eq!(parsed.llama_cpp.tag, "b11804");
+        assert_eq!(parsed.llama_cpp.tag, "b12845");
         let file = &parsed.models[0].files[0];
         assert_eq!(file.quant, Quant::Q4_K_M);
         assert_eq!(
@@ -530,15 +535,15 @@ mod tests {
     fn assets_for_returns_every_asset_of_a_variant() {
         let text = format!(
             r#"{{ "schema": "{SCHEMA}", "generated_at": "2026-11-27T03:00:00Z",
-              "llama_cpp": {{ "tag": "b11804", "assets": [
+              "llama_cpp": {{ "tag": "b12845", "assets": [
                 {{ "os": "windows", "arch": "x86_64", "variant": "cpu",
-                  "url": "{prefix}b11804/llama-b11804-bin-win-cpu-x64.zip",
+                  "url": "{prefix}b12845/llama-b12845-bin-win-cpu-x64.zip",
                   "size": 1, "sha256": "{SHA_A}" }},
                 {{ "os": "windows", "arch": "x86_64", "variant": "cuda12",
-                  "url": "{prefix}b11804/llama-b11804-bin-win-cuda-12.4-x64.zip",
+                  "url": "{prefix}b12845/llama-b12845-bin-win-cuda-12.4-x64.zip",
                   "size": 2, "sha256": "{SHA_A}", "min_driver": "551.61" }},
                 {{ "os": "windows", "arch": "x86_64", "variant": "cuda12",
-                  "url": "{prefix}b11804/cudart-llama-bin-win-cuda-12.4-x64.zip",
+                  "url": "{prefix}b12845/cudart-llama-bin-win-cuda-12.4-x64.zip",
                   "size": 3, "sha256": "{SHA_A}", "min_driver": "551.61" }}
               ] }},
               "models": [] }}"#,
@@ -554,6 +559,41 @@ mod tests {
                 .min_driver
                 .as_deref(),
             Some("551.61")
+        );
+    }
+
+    #[test]
+    fn catalog_arch_carries_hybrid_and_loop_mixes() {
+        // Old catalogs omit `kv_layers`; they must keep the dense assumption.
+        let old = catalog(SCHEMA, &[model("a", SHA_A)]);
+        let parsed = parse_catalog(&old).expect("old catalog parses");
+        assert_eq!(parsed.models[0].arch.kv_layers, None);
+
+        let text = r#"{ "schema": "attune-catalog/1", "generated_at": "2026-11-29T03:00:00Z",
+          "llama_cpp": { "tag": "b12845", "assets": [] },
+          "models": [{
+            "id": "inkling-2-mini", "display": "Inkling 2 Mini",
+            "publisher": "thinkingmachines", "license": "apache-2.0",
+            "gated": false, "params": 26070390272,
+            "arch": {
+              "n_layer": 24, "n_kv_heads": 8, "head_dim": 128,
+              "kv_layers": {
+                "full": 4, "sliding": 20, "conv": 0,
+                "loops": { "passes": 3, "full": 2, "sliding": 10, "conv": 0 }
+              }
+            },
+            "ctx_default": 4096,
+            "files": [{ "quant": "q4_k_m", "repo": "unsloth/Inkling-2-Mini-GGUF",
+              "file": "Inkling-2-Mini-UD-Q4_K_M.gguf", "revision": "0123abcd",
+              "size": 16610544608, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }]
+          }] }"#;
+        let parsed = parse_catalog(text).expect("loop catalog parses");
+        let arch = parsed.models[0].arch.to_arch();
+        assert_eq!(arch.n_layer, 24);
+        assert_eq!(arch.kv_layers.map(KvLayerMix::applications), Some(48));
+        assert_eq!(
+            crate::model::kv_bytes_per_token(&arch),
+            2.0 * 18.0 * 8.0 * 128.0 * 2.0
         );
     }
 

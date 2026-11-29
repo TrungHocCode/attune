@@ -575,3 +575,57 @@ the 15 TFLOP/s constant for GPU TTFT in `tune` and `estimate`.
 `estimate --model Qwen3-4B-Q4_K_M.gguf --device gpu --bench-json <bench>`
 then predicts 63.2 tok/s and a 265.5 ms TTFT with the measured 15.5 TFLOP/s
 and 79 MiB buffer, and reports the margin instead of a bare fit flag.
+
+## Pin re-validation b11804 → b12845 (2026-11-29)
+
+llama.cpp b11804 is re-pinned to **b12845** (build 12845, commit `b80ec40d0`,
+2026-11-29) so `inkling2_loop` GGUFs load: the loop-slot fix landed in b12611
+(#32704), and b12845 is the newest release whose six Windows/Linux asset
+patterns all exist. All eight pinned archives were downloaded and their
+SHA-256 matched the release API digest (Windows CPU 25,413,690 B, Vulkan
+39,399,649 B, CUDA 371,650,106 B + cudart 391,443,627 B; Linux CPU 23,590,777 B,
+Vulkan 37,393,784 B, CUDA 227,455,911 B + cudart 594,379,775 B).
+
+**Conditions:** Windows 11, Core 5 210H, RTX 4050 Laptop 6 GB (driver 561.00),
+15.6 GB RAM, AC power, Balanced plan. Quiet guard: 5.4–6.5 GB RAM available and
+5.9 GB VRAM free before each run; GPU 50–63 °C. llama.cpp b12845
+(`b80ec40d0`), Vulkan with `-dev Vulkan1`; attune stack `da59de1` (the dense
+estimate path is unchanged by this stack, so the v0.7.1 predictions still
+apply).
+
+**Ground truth:** `llama-bench -p 512 -n 128 -r 5 -fa on -dev Vulkan1` with
+`-ngl 99` (4B/8B full offload), `-ngl 30` (attune's 14B split, 30/49), or
+`-ngl 0 -t 8` (CPU). TTFT is `512 / pp512`.
+
+**Table 1. Uncalibrated prediction vs b12845**
+
+| Model | Offload | Predicted decode | Measured decode | Error | Predicted TTFT | Measured TTFT | Error |
+|---|---|---|---|---|---|---|---|
+| Qwen3 4B Q4_K_M | 37/37 | 63.2 | 61.62 ± 1.45 | +2.6% | 274.6 ms | 252.9 ms | +8.6% |
+| Qwen3 8B Q4_K_M | 37/37 | 30.7 | 35.42 ± 0.61 | −13.3% | 559.2 ms | 494.9 ms | +13.0% |
+| Qwen2.5 14B Q4_K_M | 30/49 | 7.6 | 7.45 ± 0.50 | +2.0% | 1298.7 ms | 1518.8 ms | −14.5% |
+| Qwen3 4B, CPU (`-t 8`) | 0/37 | 12.65 | 13.67 ± 0.08 | −7.5% | 6538 ms | 6418 ms | +1.9% |
+
+Every decode row is inside M3's uncalibrated (< 25%) bar and every TTFT row is
+inside ±15%. No band broke.
+
+**Table 2. Parity with the 2026-11-29 post-#150 rerun (b11804)**
+
+| Model | b11804 | b12845 | Δ |
+|---|---|---|---|
+| Qwen3 4B full | 59.15 | 61.62 | +4.2% |
+| Qwen3 8B full | 33.47 | 35.42 | +5.8% |
+| Qwen2.5 14B split (30/49) | 7.84 | 7.45 | −5.0% |
+| Qwen3 4B CPU | 11.49 | 13.67 | +19.0% |
+
+The 4B/8B/14B moves are inside the session spread seen between the M7 and
+post-#150 reruns. The CPU 4B is a real build/session win over the old
+10.7–11.4 range, not a regression; the CPU-only build was used (no GPU backend
+loaded).
+
+**14B split against llama.cpp auto-fit:** auto-fit (`llama-server` defaults,
+`-ngl auto --fit on`, 4 slots, 4096-token slots on b12845) measured
+**4.96 tok/s**; attune's 30/49 profile measured 7.45 tok/s, **1.50×** (the
+post-#150 rerun was 1.60×). The relative win holds.
+
+Raw per-run JSON/logs are kept outside the repo.

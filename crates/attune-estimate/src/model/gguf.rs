@@ -34,7 +34,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 
 use super::catalog::{ModelEntry, MODEL_CATALOG};
-use super::{moe_active_params, Arch, KvLayerMix, MoeSpec};
+use super::{moe_active_params, Arch, KvLayerMix, KvLoop, MoeSpec};
 use crate::EstimateError;
 
 /// Hard cap on how many header bytes [`probe_gguf`] reads.
@@ -78,6 +78,14 @@ const MAX_ARRAY_DEPTH: u32 = 16;
 /// Largest per-layer metadata array kept. Real stacks have well under 512
 /// layers; anything above this is not a layer list we can trust.
 const MAX_LAYER_ARRAY: u64 = 4096;
+
+/// Per-stored-layer attention kind recovered from a header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerKind {
+    Full,
+    Sliding,
+    Conv,
+}
 
 /// Facts read from one GGUF header.
 ///
@@ -357,6 +365,9 @@ fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, Esti
     // Per-layer `attention.head_count_kv` arrays (LFM2 writes one entry per
     // layer, with 0 for convolution blocks).
     let mut kv_head_arrays: Vec<(String, Vec<u64>)> = Vec::new();
+    // Per-layer `attention.sliding_window_pattern` arrays (Inkling-2 writes
+    // one bool per layer, true for a sliding-window layer).
+    let mut layer_arrays: Vec<(String, Vec<u64>)> = Vec::new();
     let mut truncated = false;
 
     for _ in 0..kv_count {
@@ -378,10 +389,20 @@ fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, Esti
         };
 
         // Keep the per-layer KV-head array that hybrid writers (LFM2) emit;
-        // `read_value` would otherwise skip it as an opaque array.
-        if value_type == TYPE_ARRAY && key.ends_with(".attention.head_count_kv") {
+        // `read_value` would otherwise skip it as an opaque array. The
+        // sliding-window schedule is a bool array in loop writers.
+        if value_type == TYPE_ARRAY
+            && (key.ends_with(".attention.head_count_kv")
+                || key.ends_with(".attention.sliding_window_pattern"))
+        {
             match reader.read_integer_array() {
-                Ok(Some(values)) => kv_head_arrays.push((key.to_string(), values)),
+                Ok(Some(values)) => {
+                    if key.ends_with(".attention.head_count_kv") {
+                        kv_head_arrays.push((key.to_string(), values));
+                    } else {
+                        layer_arrays.push((key.to_string(), values));
+                    }
+                }
                 Ok(None) => {}
                 Err(HeaderError::Truncated) => {
                     truncated = true;
@@ -470,22 +491,74 @@ fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, Esti
     let per_layer_kv = kv_head_arrays.iter().rev().find_map(|(candidate, values)| {
         (candidate == &format!("{architecture}.attention.head_count_kv")).then_some(values)
     });
+    let sliding_pattern = layer_arrays.iter().rev().find_map(|(candidate, values)| {
+        (candidate == &format!("{architecture}.attention.sliding_window_pattern")).then_some(values)
+    });
     let mut n_kv_heads = head_count_kv.or(head_count).unwrap_or(0);
-    let mut kv_layers = None;
+    let mut layer_kinds: Option<Vec<LayerKind>> = None;
     if let Some(values) = per_layer_kv {
         let full = values.iter().filter(|&&heads| heads > 0).count();
-        if let (Ok(full), Ok(total)) = (u32::try_from(full), u32::try_from(values.len())) {
-            if full > 0 {
-                let max_heads = values.iter().copied().max().unwrap_or(0);
-                n_kv_heads = u32::try_from(max_heads).unwrap_or(u32::MAX);
-                kv_layers = Some(KvLayerMix {
-                    full,
-                    sliding: 0,
-                    conv: total - full,
-                });
+        if full > 0 {
+            let max_heads = values.iter().copied().max().unwrap_or(0);
+            n_kv_heads = u32::try_from(max_heads).unwrap_or(u32::MAX);
+            layer_kinds = Some(
+                values
+                    .iter()
+                    .map(|&heads| {
+                        if heads > 0 {
+                            LayerKind::Full
+                        } else {
+                            LayerKind::Conv
+                        }
+                    })
+                    .collect(),
+            );
+        }
+    }
+
+    // Loop writers (Inkling-2) emit the per-layer sliding schedule as a bool
+    // array: `true` marks a sliding-window layer. It refines the head-count
+    // array (which only distinguishes attention from convolution), so a layer
+    // with zero KV heads stays a convolution block. Only honour it when it
+    // describes exactly one entry per stored layer.
+    if let Some(pattern) = sliding_pattern
+        .filter(|values| u32::try_from(values.len()).is_ok_and(|len| len == block_count))
+    {
+        match layer_kinds.as_mut() {
+            Some(kinds) => {
+                for (kind, &sliding) in kinds.iter_mut().zip(pattern) {
+                    if sliding != 0 && *kind == LayerKind::Full {
+                        *kind = LayerKind::Sliding;
+                    }
+                }
+            }
+            None => {
+                layer_kinds = Some(
+                    pattern
+                        .iter()
+                        .map(|&sliding| {
+                            if sliding != 0 {
+                                LayerKind::Sliding
+                            } else {
+                                LayerKind::Full
+                            }
+                        })
+                        .collect(),
+                );
             }
         }
     }
+
+    let mut kv_layers = layer_kinds.as_ref().and_then(|kinds| {
+        let mix = KvLayerMix {
+            full: u32::try_from(kinds.iter().filter(|k| **k == LayerKind::Full).count()).ok()?,
+            sliding: u32::try_from(kinds.iter().filter(|k| **k == LayerKind::Sliding).count())
+                .ok()?,
+            conv: u32::try_from(kinds.iter().filter(|k| **k == LayerKind::Conv).count()).ok()?,
+            loops: None,
+        };
+        (mix.full + mix.sliding > 0).then_some(mix)
+    });
 
     // Gemma-2/3-style headers carry only `sliding_window` plus a pattern
     // length: one full-attention layer every `pattern` layers. This is an
@@ -502,6 +575,55 @@ fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, Esti
                     full,
                     sliding: block_count - full,
                     conv: 0,
+                    loops: None,
+                });
+            }
+        }
+    }
+
+    // A loop transformer re-applies the core between `loop.start` (inclusive)
+    // and `loop.end` (exclusive) `loop.count` times. Each application keeps
+    // its own KV cache, so the core counts once per pass; the stored layers
+    // (and therefore the weights) do not change.
+    let loop_start = narrow("loop.start", lookup("loop.start"))?;
+    let loop_end = narrow("loop.end", lookup("loop.end"))?;
+    let loop_count = narrow("loop.count", lookup("loop.count"))?;
+    if let (Some(start), Some(end), Some(passes)) = (loop_start, loop_end, loop_count) {
+        if passes >= 2 && start < end && end <= block_count {
+            let (start, end) = (start as usize, end as usize);
+            let base = kv_layers.unwrap_or(KvLayerMix {
+                full: block_count,
+                sliding: 0,
+                conv: 0,
+                loops: None,
+            });
+            let core = layer_kinds
+                .as_ref()
+                .filter(|kinds| kinds.len() == block_count as usize)
+                .map_or((end - start, 0, 0), |kinds| {
+                    let mut counts = (0, 0, 0);
+                    for kind in &kinds[start..end] {
+                        match kind {
+                            LayerKind::Full => counts.0 += 1,
+                            LayerKind::Sliding => counts.1 += 1,
+                            LayerKind::Conv => counts.2 += 1,
+                        }
+                    }
+                    counts
+                });
+            if let (Ok(full), Ok(sliding), Ok(conv)) = (
+                u32::try_from(core.0),
+                u32::try_from(core.1),
+                u32::try_from(core.2),
+            ) {
+                kv_layers = Some(KvLayerMix {
+                    loops: Some(KvLoop {
+                        passes,
+                        full,
+                        sliding,
+                        conv,
+                    }),
+                    ..base
                 });
             }
         }
@@ -592,6 +714,9 @@ fn is_integer_fact(key: &str) -> bool {
         || key.ends_with(".attention.key_length")
         || key.ends_with(".attention.sliding_window")
         || key.ends_with(".attention.sliding_window_pattern")
+        || key.ends_with(".loop.start")
+        || key.ends_with(".loop.end")
+        || key.ends_with(".loop.count")
         || key.ends_with(".expert_count")
         || key.ends_with(".expert_used_count")
         || key.ends_with(".expert_feed_forward_length")
@@ -735,10 +860,7 @@ impl<'a> ByteReader<'a> {
                 self.f64()?;
                 MetaValue::Other
             }
-            TYPE_BOOL => {
-                self.u8()?;
-                MetaValue::Other
-            }
+            TYPE_BOOL => MetaValue::Unsigned(u64::from(self.u8()?)),
             TYPE_STRING => MetaValue::String(self.gguf_str()?.to_string()),
             TYPE_ARRAY => {
                 self.skip_array(0)?;
@@ -836,6 +958,7 @@ fn is_integer_type(value_type: u32) -> bool {
             | TYPE_INT32
             | TYPE_UINT64
             | TYPE_INT64
+            | TYPE_BOOL
     )
 }
 
@@ -934,6 +1057,15 @@ mod tests {
             push_u64(&mut self.bytes, values.len() as u64);
             for value in values {
                 push_u32(&mut self.bytes, *value);
+            }
+        }
+
+        fn bool_array(&mut self, key: &str, values: &[bool]) {
+            self.key(key, TYPE_ARRAY);
+            push_u32(&mut self.bytes, TYPE_BOOL);
+            push_u64(&mut self.bytes, values.len() as u64);
+            for value in values {
+                self.bytes.push(u8::from(*value));
             }
         }
 
@@ -1165,6 +1297,7 @@ mod tests {
                 full: 4,
                 sliding: 0,
                 conv: 4,
+                loops: None,
             })
         );
         let probe = probe_gguf_file(&path).expect("probe");
@@ -1197,7 +1330,54 @@ mod tests {
                 full: 4,
                 sliding: 4,
                 conv: 0,
+                loops: None,
             })
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn loop_header_expands_kv_slots_without_adding_weights() {
+        // Copied from the published thinkingmachines/Inkling-2-Mini
+        // config.json (2026-11-29): 24 stored layers, one full layer every 6
+        // (local_layer_ids omits 5, 11, 17, 23), and a core 6..18 re-applied
+        // 3 times. The GGUF writer turns that into a bool sliding schedule
+        // plus `loop.start/end/count`.
+        let mut file = FakeGguf::new(3, 12);
+        file.string("general.architecture", "inkling2_loop");
+        file.u32("inkling2_loop.block_count", 24);
+        file.u32("inkling2_loop.embedding_length", 2304);
+        // The published file writes per-layer arrays for both head counts.
+        file.u32_array("inkling2_loop.attention.head_count", &[24; 24]);
+        file.u32_array("inkling2_loop.attention.head_count_kv", &[8; 24]);
+        file.u32("inkling2_loop.attention.key_length", 128);
+        file.u32("inkling2_loop.attention.sliding_window", 1_024);
+        let mut sliding = vec![true; 24];
+        for full in [5, 11, 17, 23] {
+            sliding[full] = false;
+        }
+        file.bool_array("inkling2_loop.attention.sliding_window_pattern", &sliding);
+        file.u32("inkling2_loop.loop.start", 6);
+        file.u32("inkling2_loop.loop.end", 18);
+        file.u32("inkling2_loop.loop.count", 3);
+        file.u32("inkling2_loop.expert_count", 128);
+        file.u32("inkling2_loop.expert_used_count", 8);
+        file.u32("inkling2_loop.expert_feed_forward_length", 1_152);
+        file.u64("general.parameter_count", 26_400_000_000);
+
+        let path = write_temp("loop", "inkling2-mini.gguf", file.bytes());
+        let probe = probe_gguf_file(&path).expect("loop header");
+        let mix = probe.facts.kv_layers.expect("loop mix");
+        assert_eq!((mix.full, mix.sliding, mix.conv), (4, 20, 0));
+        let loops = mix.loops.expect("loop core");
+        assert_eq!((loops.passes, loops.full, loops.sliding), (3, 2, 10));
+        assert_eq!(mix.applications(), 48);
+
+        let arch = probe.arch.expect("arch");
+        assert_eq!(arch.n_layer, 24);
+        assert_eq!(
+            crate::model::kv_bytes_per_token(&arch),
+            2.0 * 18.0 * 8.0 * 128.0 * 2.0
         );
         cleanup(&path);
     }
