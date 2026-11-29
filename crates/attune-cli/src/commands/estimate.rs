@@ -128,7 +128,7 @@ struct BandwidthResolution {
 /// Only a `Full` bandwidth report carries a median *and* a best sample; the
 /// quick report is best-of-reps only, so it cannot produce a spread.
 fn spread_from_bench(bench: &BenchReport) -> Option<f64> {
-    match &bench.bandwidth {
+    match bench.bandwidth.as_ref()? {
         BandwidthReport::Full(full) => spread_pct_from_stats(&full.read),
         BandwidthReport::Quick(_) => None,
     }
@@ -149,9 +149,10 @@ fn resolve_bandwidth(
         Some(value) => value,
         None => {
             let report = run_quick().context("failed to measure memory bandwidth")?;
-            match report.bandwidth {
-                BandwidthReport::Quick(read) => read.read_gbps,
-                BandwidthReport::Full(full) => full.read.median_gbps,
+            match report.bandwidth.as_ref() {
+                Some(BandwidthReport::Quick(read)) => read.read_gbps,
+                Some(BandwidthReport::Full(full)) => full.read.median_gbps,
+                None => return Err(anyhow!("quick bandwidth probe returned no result")),
             }
         }
     };
@@ -773,11 +774,12 @@ fn print_single(
     );
     if let Some(fit) = report.ram_fit {
         println!(
-            "RAM:         {:.1} GB needed (weights {:.1} + KV {:.1}), {:.1} GB available ({})",
+            "RAM:         {:.1} GB needed (weights {:.1} + KV {:.1}), {:.1} GB available {} ({})",
             fit.peak_bytes / 1e9,
             fit.weight_bytes / 1e9,
             fit.kv_bytes / 1e9,
             fit.avail_bytes / 1e9,
+            super::free_now_label(),
             if fit.fits { "fits" } else { "OOM" },
         );
     }
@@ -1196,7 +1198,7 @@ mod tests {
         BenchReport {
             schema: attune_bench::SCHEMA.to_string(),
             mode: "full".to_string(),
-            bandwidth: attune_bench::BandwidthReport::Full(FullBandwidthResult {
+            bandwidth: Some(attune_bench::BandwidthReport::Full(FullBandwidthResult {
                 read: KernelStats {
                     median_gbps: 20.0,
                     best_gbps: 22.0,
@@ -1214,7 +1216,7 @@ mod tests {
                 reps: 5,
                 flops: None,
                 resources: None,
-            }),
+            })),
             flops: None,
             int8: None,
             resources: None,
@@ -1687,7 +1689,7 @@ mod tests {
         let resolved =
             resolve_model(Some(name), None, None, false, None).expect("GGUF file should resolve");
         assert_eq!(resolved.label, name);
-        assert_eq!(resolved.display, name);
+        assert_eq!(resolved.display, attune_profile::display_path(&path));
         assert_eq!(resolved.params, 8_200_000_000);
         // 2 (K+V) × 36 layers × 8 KV heads × (4096/32) × 2 bytes.
         assert_eq!(resolved.kv_per_token, 2.0 * 36.0 * 8.0 * 128.0 * 2.0);
@@ -1947,12 +1949,12 @@ mod tests {
     #[test]
     fn spread_from_quick_bench_is_unavailable() {
         let mut bench = bench_with_e2e(55.6, 120.0);
-        bench.bandwidth = BandwidthReport::Quick(ReadResult {
+        bench.bandwidth = Some(BandwidthReport::Quick(ReadResult {
             read_gbps: 20.0,
             buffer_mib: 256,
             threads: 8,
             reps: 3,
-        });
+        }));
         assert_eq!(spread_from_bench(&bench), None);
     }
 

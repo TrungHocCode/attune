@@ -71,6 +71,30 @@ fn print_pretty_quick(result: &ReadResult) {
     );
 }
 
+/// The follow-up lines after a quick run, so the number is not a dead end.
+fn bench_next_step(has_gpu: bool) -> Vec<String> {
+    let mut lines = vec!["Next: attune bench --model <file> [--save]".to_string()];
+    if has_gpu {
+        lines.push("Next (GPU): attune bench --device gpu --model <file> [--save]".to_string());
+    }
+    lines
+}
+
+fn print_bench_next_step(has_gpu: bool) {
+    println!();
+    for line in bench_next_step(has_gpu) {
+        println!("{line}");
+    }
+}
+
+/// Whether a discrete GPU is present, so the quick run can name the GPU path.
+fn has_usable_gpu() -> bool {
+    attune_hal::gpu::detect()
+        .devices
+        .iter()
+        .any(|device| matches!(device.vendor.as_str(), "nvidia" | "amd"))
+}
+
 /// Human-readable bytes: pick KB / MB / GB based on magnitude. Used only in
 /// informational footers (not in the JSON contract).
 fn human_bytes(bytes: u64) -> String {
@@ -231,6 +255,11 @@ fn print_pretty_e2e(e2e: &E2eResult) {
             e2e.engine,
         );
     }
+    print_e2e_resources(e2e);
+}
+
+/// The resource line shared by the CPU and GPU e2e renderers, printed once.
+fn print_e2e_resources(e2e: &E2eResult) {
     let power = match e2e.power_avg_watts {
         Some(watts) => format!("{watts:.1} W avg"),
         None => "power unavailable (no counter)".to_string(),
@@ -245,7 +274,10 @@ fn print_pretty_e2e(e2e: &E2eResult) {
 
 /// One line for the GPU full-offload measurement. The eta suffix only appears
 /// when the theoretical VRAM bandwidth is known for this GPU.
-fn print_pretty_gpu(gpu: &GpuE2eResult) {
+///
+/// `e2e` supplies the TTFT from the same run, so the generic `llama.cpp e2e`
+/// line (which repeated the decode figure) is not printed alongside it.
+fn print_pretty_gpu(gpu: &GpuE2eResult, e2e: Option<&E2eResult>) {
     let name = match gpu.device_name.as_deref() {
         Some(name) => format!(" {name}"),
         None => String::new(),
@@ -258,8 +290,11 @@ fn print_pretty_gpu(gpu: &GpuE2eResult) {
         .decode_source
         .as_deref()
         .map_or(String::new(), |source| format!(" [{source} decode]"));
+    let ttft = e2e
+        .filter(|e2e| e2e.ttft_ms.is_finite() && e2e.ttft_ms > 0.0)
+        .map_or(String::new(), |e2e| format!("TTFT {:.1} ms, ", e2e.ttft_ms));
     println!(
-        "GPU e2e ({}, {}{}): decode {:.1} tok/s, prefill {:.0} tok/s (TTFT-derived) -> effective VRAM {:.0} GB/s{}{source}",
+        "GPU e2e ({}, {}{}): {ttft}decode {:.1} tok/s, prefill {:.0} tok/s (TTFT-derived) -> effective VRAM {:.0} GB/s{}{source}",
         gpu.build,
         gpu.device,
         name,
@@ -426,7 +461,7 @@ fn prepare_gpu_bench(
 fn json_envelope_with_model(
     probe: &LlamaProbeReport,
     report: &BenchReport,
-    bandwidth_value: &serde_json::Value,
+    bandwidth_value: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value> {
     let mut bench = serde_json::Map::new();
     bench.insert(
@@ -437,7 +472,9 @@ fn json_envelope_with_model(
         "mode".to_string(),
         serde_json::Value::String(report.mode.clone()),
     );
-    bench.insert("bandwidth".to_string(), bandwidth_value.clone());
+    if let Some(bandwidth) = bandwidth_value {
+        bench.insert("bandwidth".to_string(), bandwidth.clone());
+    }
     if let Some(flops) = report.flops.as_ref() {
         bench.insert("flops".to_string(), serde_json::to_value(flops)?);
     }
@@ -479,7 +516,11 @@ fn write_json_value(path: &Path, value: &serde_json::Value) -> Result<()> {
 /// Build the bandwidth-only subshape for the slice-5-compatible JSON
 /// envelope. Top-level `read` / `write` / `copy` keys, not the
 /// `bandwidth: { … }` wrapper — keeping the slices-1-4 contracts intact.
-fn bandwidth_value(bandwidth: &BandwidthReport, flops: &Option<FlopsResult>) -> serde_json::Value {
+fn bandwidth_value(
+    bandwidth: Option<&BandwidthReport>,
+    flops: &Option<FlopsResult>,
+) -> Option<serde_json::Value> {
+    let bandwidth = bandwidth?;
     let mut value = match bandwidth {
         BandwidthReport::Quick(r) => serde_json::to_value(r).expect("ReadResult serialises"),
         BandwidthReport::Full(r) => serde_json::json!({
@@ -499,7 +540,7 @@ fn bandwidth_value(bandwidth: &BandwidthReport, flops: &Option<FlopsResult>) -> 
             );
         }
     }
-    value
+    Some(value)
 }
 
 // ---- entry point ---------------------------------------------------------
@@ -561,26 +602,28 @@ pub fn run(
 
     if quick {
         let report = run_quick()?;
-        let bw_value = bandwidth_value(&report.bandwidth, &report.flops);
+        let bw_value = bandwidth_value(report.bandwidth.as_ref(), &report.flops);
         if json {
             let value = match probe.as_ref() {
                 None => serde_json::to_value(&report)?,
-                Some(p) => json_envelope_with_model(p, &report, &bw_value)?,
+                Some(p) => json_envelope_with_model(p, &report, bw_value.as_ref())?,
             };
             println!("{}", serde_json::to_string_pretty(&value)?);
         } else {
-            match &report.bandwidth {
-                BandwidthReport::Quick(r) => print_pretty_quick(r),
-                BandwidthReport::Full(_) => unreachable!("quick mode returns ReadResult"),
+            match report.bandwidth.as_ref() {
+                Some(BandwidthReport::Quick(r)) => print_pretty_quick(r),
+                Some(BandwidthReport::Full(_)) => unreachable!("quick mode returns ReadResult"),
+                None => unreachable!("quick mode always measures bandwidth"),
             }
             if let Some(p) = probe.as_ref() {
                 print_pretty_llama(p);
             }
+            print_bench_next_step(has_usable_gpu());
         }
         if let Some(path) = save {
             let value = match probe.as_ref() {
                 None => serde_json::to_value(&report)?,
-                Some(p) => json_envelope_with_model(p, &report, &bw_value)?,
+                Some(p) => json_envelope_with_model(p, &report, bw_value.as_ref())?,
             };
             write_json_value(path, &value)?;
         }
@@ -600,7 +643,13 @@ pub fn run(
         run_e2e(&gpu.cli, &warmup)?;
     }
     let hw = HardwareInfo::detect()?;
-    let mut report = run_full(&hw, e2e_cfg.as_ref(), e2e_cli.as_deref())?;
+    // A GPU calibration run only needs the e2e measurement: running the CPU
+    // bandwidth/FLOPS sweeps would add minutes and print a second decode
+    // line for data `--calibrate` never reads.
+    let mut report = match (&gpu, e2e_cfg.as_ref(), e2e_cli.as_deref()) {
+        (Some(_), Some(cfg), Some(cli)) => attune_bench::gpu_only(run_e2e(cli, cfg)?),
+        _ => run_full(&hw, e2e_cfg.as_ref(), e2e_cli.as_deref())?,
+    };
     if let (Some(gpu), Some(e2e_block), Some(model_path)) = (&gpu, report.e2e.as_ref(), model) {
         let weight_bytes = std::fs::metadata(model_path)
             .map(|meta| meta.len())
@@ -673,7 +722,7 @@ pub fn run(
             },
         ));
     }
-    let bw_value = bandwidth_value(&report.bandwidth, &report.flops);
+    let bw_value = bandwidth_value(report.bandwidth.as_ref(), &report.flops);
     // The e2e run stands in for the probe, so the `--model` JSON keeps its
     // `{ "llama": …, "bench": … }` envelope.
     let load = match (report.e2e.as_ref(), e2e_cli.as_deref()) {
@@ -683,22 +732,26 @@ pub fn run(
     if json {
         let value = match load.as_ref() {
             None => serde_json::to_value(&report)?,
-            Some(l) => json_envelope_with_model(l, &report, &bw_value)?,
+            Some(l) => json_envelope_with_model(l, &report, bw_value.as_ref())?,
         };
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         print_report_pretty(&report, &hw);
-        if let Some(e2e_block) = report.e2e.as_ref() {
-            print_pretty_e2e(e2e_block);
-        }
-        if let Some(gpu_block) = report.gpu.as_ref() {
-            print_pretty_gpu(gpu_block);
+        match (report.gpu.as_ref(), report.e2e.as_ref()) {
+            (Some(gpu_block), e2e) => {
+                print_pretty_gpu(gpu_block, e2e);
+                if let Some(e2e) = e2e {
+                    print_e2e_resources(e2e);
+                }
+            }
+            (None, Some(e2e_block)) => print_pretty_e2e(e2e_block),
+            (None, None) => {}
         }
     }
     if let Some(path) = save {
         let value = match load.as_ref() {
             None => serde_json::to_value(&report)?,
-            Some(l) => json_envelope_with_model(l, &report, &bw_value)?,
+            Some(l) => json_envelope_with_model(l, &report, bw_value.as_ref())?,
         };
         write_json_value(path, &value)?;
     }
@@ -711,7 +764,11 @@ pub fn run(
 /// reaches here, so a `BandwidthReport::Full` is the only case worth
 /// handling.
 fn print_report_pretty(report: &BenchReport, hw: &HardwareInfo) {
-    match &report.bandwidth {
+    let Some(bandwidth) = report.bandwidth.as_ref() else {
+        // GPU-only run: the GPU renderer owns the output.
+        return;
+    };
+    match bandwidth {
         BandwidthReport::Full(r) => {
             print_pretty_full(r, report.flops.as_ref(), report.resources.as_ref(), hw);
             if let Some(int8) = report.int8.as_ref() {
@@ -746,4 +803,23 @@ fn print_resources_or_skip(res: Option<&ResourceStats>) {
     }
     // Quick-mode report: no FLOPS, no DRAM footer to render. The header
     // already covered the read kernel.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_run_always_names_the_full_bench_next_step() {
+        let lines = bench_next_step(false);
+        assert_eq!(lines, ["Next: attune bench --model <file> [--save]"]);
+        assert!(!lines.iter().any(|line| line.contains("--device gpu")));
+    }
+
+    #[test]
+    fn quick_run_adds_the_gpu_path_when_a_gpu_exists() {
+        let lines = bench_next_step(true);
+        assert!(lines.iter().any(|line| line.contains("--device gpu")));
+        assert!(lines.iter().any(|line| line.contains("--model <file>")));
+    }
 }

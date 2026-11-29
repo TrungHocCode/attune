@@ -1008,7 +1008,7 @@ mod tests {
         attune_bench::BenchReport {
             schema: attune_bench::SCHEMA.to_string(),
             mode: "full".to_string(),
-            bandwidth: attune_bench::BandwidthReport::Full(FullBandwidthResult {
+            bandwidth: Some(attune_bench::BandwidthReport::Full(FullBandwidthResult {
                 read: KernelStats {
                     median_gbps: 20.0,
                     best_gbps: 22.0,
@@ -1026,7 +1026,7 @@ mod tests {
                 reps: 5,
                 flops: None,
                 resources: None,
-            }),
+            })),
             flops: None,
             int8: None,
             resources: None,

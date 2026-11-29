@@ -144,9 +144,10 @@ fn resolve_bandwidth(bandwidth_gbps: Option<f64>) -> Result<f64> {
         }
         None => {
             let report = run_quick().context("failed to measure memory bandwidth")?;
-            match report.bandwidth {
-                BandwidthReport::Quick(read) => Ok(read.read_gbps),
-                BandwidthReport::Full(full) => Ok(full.read.median_gbps),
+            match report.bandwidth.as_ref() {
+                Some(BandwidthReport::Quick(read)) => Ok(read.read_gbps),
+                Some(BandwidthReport::Full(full)) => Ok(full.read.median_gbps),
+                None => Err(anyhow!("quick bandwidth probe returned no result")),
             }
         }
     }
@@ -636,7 +637,12 @@ fn render_table(
             );
         }
         (Some(ram), false) => {
-            let _ = writeln!(out, "RAM:    {:.1} GB available", ram / 1e9);
+            let _ = writeln!(
+                out,
+                "RAM:    {:.1} GB available {}",
+                ram / 1e9,
+                super::free_now_label()
+            );
         }
         (None, _) => {
             let _ = writeln!(out, "RAM:    unknown (fit check skipped)");
