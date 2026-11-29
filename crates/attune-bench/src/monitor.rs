@@ -354,7 +354,9 @@ impl Accumulator {
 /// every platform — and derive the percentage from its delta with
 /// [`cpu_pct_from_ms`], which is rate-independent and unit-testable.
 pub struct SysinfoSampler {
-    system: sysinfo::System,
+    /// `None` only when sysinfo cannot initialise on this platform. Sampling
+    /// then degrades to zeros instead of failing the whole bench run.
+    system: Option<sysinfo::System>,
     pid: sysinfo::Pid,
     /// Last `(cpu_milliseconds, when)` reading — a percentage needs two.
     last_cpu_ms: Option<(u64, Instant)>,
@@ -374,8 +376,10 @@ impl SysinfoSampler {
     /// Sample an arbitrary process by pid (a later slice will point this at
     /// the backend's child process).
     pub fn with_pid(pid: sysinfo::Pid) -> Self {
-        let mut system = sysinfo::System::new();
-        refresh(&mut system, pid);
+        let mut system = sysinfo::System::new().ok();
+        if let Some(system) = system.as_mut() {
+            refresh(system, pid);
+        }
         Self {
             system,
             pid,
@@ -392,11 +396,13 @@ impl Default for SysinfoSampler {
 
 impl Sampler for SysinfoSampler {
     fn sample(&mut self) -> Sample {
-        refresh(&mut self.system, self.pid);
+        if let Some(system) = self.system.as_mut() {
+            refresh(system, self.pid);
+        }
         // Timestamped after the refresh so consecutive readings bracket the
         // window in which the process actually burned CPU.
         let now = Instant::now();
-        let (ram_bytes, cpu_ms) = match self.system.process(self.pid) {
+        let (ram_bytes, cpu_ms) = match self.system.as_ref().and_then(|sys| sys.process(self.pid)) {
             Some(proc) => (proc.memory(), proc.accumulated_cpu_time()),
             // The pid vanished (process exited): report zero and keep the last
             // known CPU total so the next reading can still be a delta.

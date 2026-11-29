@@ -197,9 +197,8 @@ pub fn fetch_range(
 /// Free bytes on the disk holding `path` (longest matching mount point).
 pub fn free_disk_bytes(path: &Path) -> Option<u64> {
     let path = std::path::absolute(path).ok()?;
-    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     disks
-        .list()
         .iter()
         .filter(|disk| path.starts_with(disk.mount_point()))
         .max_by_key(|disk| disk.mount_point().as_os_str().len())

@@ -56,7 +56,8 @@ pub fn theoretical_gbps(speed_mts: u64, channels: u32) -> f64 {
 pub fn detect() -> Result<MemoryInfo, HalError> {
     use sysinfo::System;
 
-    let mut sys = System::new_all();
+    let mut sys = System::new_all()
+        .map_err(|err| HalError::Detection(format!("sysinfo could not start: {err}")))?;
     sys.refresh_memory();
     let total = sys.total_memory(); // bytes in sysinfo 0.36
     let available = sys.available_memory();
@@ -81,7 +82,9 @@ pub fn detect() -> Result<MemoryInfo, HalError> {
 
 /// Live available RAM in bytes (cheap: refreshes memory only). `0` if unknown.
 pub fn available_bytes() -> u64 {
-    let mut sys = sysinfo::System::new();
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return 0;
+    };
     sys.refresh_memory();
     sys.available_memory()
 }
@@ -89,7 +92,7 @@ pub fn available_bytes() -> u64 {
 /// Resident set size of process `pid` in bytes, or `None` if it is gone.
 pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     let pid = sysinfo::Pid::from_u32(pid);
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().ok()?;
     sys.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[pid]),
         true,
