@@ -198,7 +198,7 @@ pub fn resolve_model_file(
             if std::fs::metadata(&path).is_ok_and(|m| m.len() == source.size) {
                 // A local file the profile points at is read in place and is
                 // never replaced by a download.
-                profile.model.path = path.display().to_string();
+                profile.model.path = attune_profile::display_path(&path);
                 return Ok(());
             }
 
@@ -209,7 +209,7 @@ pub fn resolve_model_file(
             };
             let dest = download_destination(&source, &download_home)?;
             if std::fs::metadata(&dest).is_ok_and(|m| m.len() == source.size) {
-                profile.model.path = dest.display().to_string();
+                profile.model.path = attune_profile::display_path(&dest);
                 return Ok(());
             }
 
@@ -218,14 +218,14 @@ pub fn resolve_model_file(
             let what = format!(
                 "{} ({size_gb:.1} GB) from {url} to {}",
                 source.file,
-                dest.display()
+                attune_profile::display_path(&dest)
             );
             if matches!(consent, DownloadConsent::No) {
                 return Err(ServeError::InvalidConfig(format!(
                     "model file `{}` is missing or has the wrong size; pass --yes to download \
                      {size_gb:.1} GB from {url} to {}",
-                    path.display(),
-                    dest.display()
+                    attune_profile::display_path(&path),
+                    attune_profile::display_path(&dest)
                 )));
             }
             let mut confirm = |size: u64| match consent {
@@ -238,16 +238,16 @@ pub fn resolve_model_file(
                 DownloadConsent::Ask(ask) => ask(size, &what),
             };
             ensure_model(&dest, &source, &mut confirm, progress)?;
-            profile.model.path = dest.display().to_string();
+            profile.model.path = attune_profile::display_path(&dest);
         }
         None if !path.exists() => {
             return Err(ServeError::InvalidConfig(format!(
                 "model file `{}` not found",
-                path.display()
+                attune_profile::display_path(&path)
             )));
         }
         None => {
-            profile.model.path = path.display().to_string();
+            profile.model.path = attune_profile::display_path(&path);
         }
     }
     Ok(())
@@ -1229,12 +1229,9 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("pass --yes to download 2.5 GB"), "{text}");
         assert!(
-            text.contains(
-                &home
-                    .join("models/Qwen/repo-GGUF/m.gguf")
-                    .display()
-                    .to_string()
-            ),
+            text.contains(&attune_profile::display_path(
+                &home.join("models/Qwen/repo-GGUF/m.gguf")
+            )),
             "{text}"
         );
         assert_eq!(std::fs::read(&file).expect("read"), b"x");

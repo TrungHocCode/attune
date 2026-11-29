@@ -92,8 +92,10 @@ fn print_pretty(hw: &HardwareInfo) {
         }
     }
     println!(
-        "RAM:        {:.1} GB total / {:.1} GB available",
-        hw.memory.total_gb, hw.memory.available_gb,
+        "RAM:        {:.1} GB total / {:.1} GB available {}",
+        hw.memory.total_gb,
+        hw.memory.available_gb,
+        super::free_now_label(),
     );
     println!("OS:         {}", hw.os);
 }
