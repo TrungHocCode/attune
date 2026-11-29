@@ -18,6 +18,15 @@ use anyhow::Result;
 use clap::{ArgGroup, Subcommand};
 use std::path::PathBuf;
 
+/// Suffix for a RAM figure read from a live probe (not a `--max-ram` budget).
+///
+/// Every command probes once, so the number is a snapshot that can differ
+/// between runs; the shared label keeps that honest without repeating the
+/// wording in four renderers.
+pub(crate) fn free_now_label() -> &'static str {
+    "(free now)"
+}
+
 #[derive(Subcommand)]
 pub enum Command {
     /// Maintainer tooling for the model catalog (used by CI)

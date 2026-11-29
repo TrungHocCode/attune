@@ -101,7 +101,7 @@ pub struct RecommendRow {
     pub tier: Tier,
     /// The recommended row of its tier.
     pub pick: bool,
-    /// The overall recommendation (largest tier with a pick).
+    /// The overall recommendation: the fastest-decoding pick that fits.
     pub star: bool,
     /// Where this row runs: `cpu`, `gpu` (full offload) or `gpu+cpu` (split).
     pub device: String,
@@ -334,15 +334,15 @@ fn verdict(ram: f64, budget: f64) -> Verdict {
 
 /// Per tier: among models with a fitting row that meets the speed bar, take
 /// the most params; a newer model within [`SAME_SIZE`] of it wins instead.
-/// The pick is that model's smallest passing file. The star is the largest
-/// tier that has a pick.
+/// The pick is that model's smallest passing file. The star is the pick with
+/// the highest predicted decode rate, so a fast small model beats a heavier
+/// one that only just clears the speed bar.
 fn mark_picks(rows: &mut [(RecommendRow, &CatalogModel)]) {
     let passes = |row: &RecommendRow| {
         row.verdict == Verdict::Fits
             && row.decode_tps >= MIN_PICK_TPS
             && row.ttft_ms <= MAX_PICK_TTFT_MS
     };
-    let mut best_tier: Option<Tier> = None;
     for tier in [Tier::Tiny, Tier::Small, Tier::Medium, Tier::Large] {
         // Smallest passing file per model in this tier.
         let mut candidates: Vec<usize> = Vec::new();
@@ -374,12 +374,21 @@ fn mark_picks(rows: &mut [(RecommendRow, &CatalogModel)]) {
             })
             .unwrap_or(biggest);
         rows[chosen].0.pick = true;
-        best_tier = Some(tier);
     }
-    if let Some(tier) = best_tier {
-        if let Some((row, _)) = rows.iter_mut().find(|(r, _)| r.pick && r.tier == tier) {
-            row.star = true;
-        }
+    // The star maximizes decode subject to fit (every pick already fits and
+    // clears the speed bar). Ties prefer the larger tier, then params, so the
+    // choice is deterministic when two predictions round to the same rate.
+    if let Some((row, _)) =
+        rows.iter_mut()
+            .filter(|(row, _)| row.pick)
+            .max_by(|(a, am), (b, bm)| {
+                a.decode_tps
+                    .total_cmp(&b.decode_tps)
+                    .then(a.tier.cmp(&b.tier))
+                    .then(am.params.cmp(&bm.params))
+            })
+    {
+        row.star = true;
     }
 }
 
@@ -606,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn star_is_the_largest_tier_with_a_pick() {
+    fn star_is_the_fastest_fitting_pick() {
         let rows = recommend(
             &[
                 model(
@@ -632,9 +641,49 @@ mod tests {
             .filter(|r| r.star)
             .map(|r| r.model_id.as_str())
             .collect();
-        assert_eq!(stars, ["small"]);
-        assert_eq!(rows[0].model_id, "small");
-        assert!(row(&rows, "tiny").pick);
+        // The 0.5B file is both the smallest and the fastest decode.
+        assert_eq!(stars, ["tiny"]);
+        assert_eq!(rows[0].model_id, "tiny");
+        assert!(row(&rows, "small").pick);
+    }
+
+    #[test]
+    fn star_prefers_a_fast_small_model_over_a_heavier_fitting_tier() {
+        // At 100 GB/s both tiers clear the 5 tok/s bar: the 14B decodes at
+        // ~11 tok/s and the 4B at ~40 tok/s, so the 4B gets the star even
+        // though the 14B is still the best of its (large) tier.
+        let fast = HwInputs {
+            bw_gbps: 100.0,
+            flops_gflops: 5_000.0,
+            int8_gops: None,
+        };
+        let rows = recommend(
+            &[
+                model(
+                    "small-4b",
+                    4 * GB,
+                    None,
+                    vec![file(Quant::Q4_K_M, 2_500_000_000)],
+                ),
+                model(
+                    "large-14b",
+                    14 * GB,
+                    None,
+                    vec![file(Quant::Q4_K_M, 8_988_110_976)],
+                ),
+            ],
+            fast,
+            &opts(100e9),
+        );
+        let stars: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.star)
+            .map(|r| r.model_id.as_str())
+            .collect();
+        assert_eq!(stars, ["small-4b"]);
+        assert!(row(&rows, "large-14b").pick, "tier-best marker stays");
+        assert!(row(&rows, "small-4b").decode_tps > row(&rows, "large-14b").decode_tps);
+        assert_eq!(rows[0].model_id, "small-4b");
     }
 
     #[test]

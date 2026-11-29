@@ -89,21 +89,48 @@ fn runs_on(row: &RecommendRow) -> String {
     }
 }
 
+/// Column width for the model name; longer names are truncated so one long
+/// catalog label cannot push every other column out of alignment.
+const MODEL_COL: usize = 26;
+
+/// Truncate or pad a model name to [`MODEL_COL`] characters. ASCII `...`
+/// keeps redirected output readable (no terminal-dependent glyphs).
+fn model_cell(display: &str) -> String {
+    let len = display.chars().count();
+    if len <= MODEL_COL {
+        format!("{display:<MODEL_COL$}")
+    } else {
+        let mut short: String = display.chars().take(MODEL_COL - 3).collect();
+        short.push_str("...");
+        short
+    }
+}
+
 /// The human table, footer included.
+///
+/// `catalog` is the full origin label (`cached 2026-11-27`), and `free_now`
+/// says whether `budget_bytes` is live free RAM rather than a `--max-ram`
+/// budget.
+#[allow(clippy::too_many_arguments)]
 pub fn render_recommend(
     rows: &[RecommendRow],
     hw: HwInputs,
     budget_bytes: f64,
-    origin: &str,
-    date: &str,
+    free_now: bool,
+    catalog: &str,
     all: bool,
     gpu: Option<&GpuTarget>,
 ) -> String {
     let mut out = String::new();
     let mut machine = format!(
-        "Machine: RAM {:.1} GB/s, {} for models · catalog {date} ({origin})",
+        "Machine: RAM {:.1} GB/s, {} for models{} · catalog {catalog}",
         hw.bw_gbps,
-        gb(budget_bytes)
+        gb(budget_bytes),
+        if free_now {
+            format!(" {}", super::free_now_label())
+        } else {
+            String::new()
+        },
     );
     if let Some(gpu) = gpu.filter(|_| rows.iter().any(|row| row.gpu_layers.is_some())) {
         let _ = write!(
@@ -116,8 +143,8 @@ pub fn render_recommend(
     let _ = writeln!(out, "{machine}\n");
     let _ = writeln!(
         out,
-        "  {:<26} {:<7} {:>9} {:>8} {:>10} {:>12}  {:<14} Fit",
-        "Model", "Quant", "Download", "RAM", "Speed", "First reply", "Runs on"
+        "  {:<MODEL_COL$} {:<7} {:>9} {:>8} {:>10} {:>12}  {:<14} Fit",
+        "Model", "Quant", "Download", "RAM", "Speed", "First reply", "Runs on",
     );
     let mut shown_per_tier = [0_usize; 4];
     for row in rows {
@@ -137,8 +164,8 @@ pub fn render_recommend(
         };
         let _ = writeln!(
             out,
-            "{mark} {:<26} {:<7} {:>9} {:>8} {:>6.1} tok/s {:>10.1} s  {:<14} {}",
-            row.display,
+            "{mark} {} {:<7} {:>9} {:>8} {:>6.1} tok/s {:>10.1} s  {:<14} {}",
+            model_cell(&row.display),
             row.quant.as_str(),
             gb(row.download_bytes as f64),
             gb(row.ram_bytes as f64),
@@ -172,6 +199,12 @@ pub fn render_recommend(
         out,
         "★ recommended · • best of its size · speed is limited by memory bandwidth, so smaller files are faster.\nPredictions are uncalibrated (about ±25%); `attune bench --model <file> --save` then `--calibrate` tightens them."
     );
+    if rows.iter().any(|row| row.gpu_layers.is_some()) {
+        let _ = writeln!(
+            out,
+            "GPU rows: `attune bench --device gpu --model <file> --save`, then `--calibrate` fits the VRAM path."
+        );
+    }
     if !all {
         let _ = writeln!(out, "--all shows every model and quant.");
     }
@@ -206,8 +239,8 @@ pub fn run(
             &rows,
             hw,
             max_ram.unwrap_or(avail_bytes),
-            loaded.origin.label(),
-            &loaded.date,
+            max_ram.is_none(),
+            &loaded.origin.label_with_date(&loaded.date),
             all,
             gpu,
         )
@@ -251,8 +284,8 @@ mod tests {
             &rows,
             hw(),
             9e9,
-            "built-in, offline",
-            "2026-11-26",
+            true,
+            "built-in, offline 2026-11-26",
             false,
             None,
         );
@@ -262,9 +295,55 @@ mod tests {
         assert!(text.contains("Next: attune run"), "{text}");
         assert!(text.contains("uncalibrated"), "{text}");
         assert!(
-            text.contains("catalog 2026-11-26 (built-in, offline)"),
+            text.contains("catalog built-in, offline 2026-11-26"),
             "{text}"
         );
+        assert!(text.contains("for models (free now)"), "{text}");
+    }
+
+    #[test]
+    fn max_ram_budget_is_not_labelled_free_now() {
+        let rows = recommend_report(&snapshot(), hw(), 64e9, Some(4e9), Device::Cpu, None);
+        let text = render_recommend(&rows, hw(), 4e9, false, "cached 2026-11-26", false, None);
+        assert!(text.contains("4.0 GB for models ·"), "{text}");
+        assert!(!text.contains("(free now)"), "{text}");
+    }
+
+    #[test]
+    fn long_model_names_are_truncated_to_the_column() {
+        let mut row = row_for("cpu", None, Some(32));
+        row.display = "Ministral 3 14B Reasoning 2512 (extremely long label)".to_string();
+        let text = render_recommend(&[row], hw(), 6e9, true, "cached 2026-11-26", true, None);
+        let data = text
+            .lines()
+            .find(|line| line.contains(" tok/s"))
+            .expect("data row");
+        assert!(data.contains("..."), "{data}");
+        assert!(!data.contains("extremely long label"), "{data}");
+        // Skip the marker + space; the name cell is exactly MODEL_COL chars,
+        // so every row's later columns start at the same offset.
+        let name: String = data.chars().skip(2).take(MODEL_COL).collect();
+        assert_eq!(name.chars().count(), MODEL_COL, "{data}");
+        assert!(name.ends_with("..."), "{data}");
+    }
+
+    #[test]
+    fn gpu_rows_add_the_gpu_calibration_path() {
+        let rows = [row_for("gpu", Some(37), Some(37))];
+        let text = render_recommend(&rows, hw(), 6e9, true, "cached 2026-11-26", true, None);
+        assert!(text.contains("--device gpu"), "{text}");
+        assert!(text.contains("then `--calibrate`"), "{text}");
+
+        let cpu = render_recommend(
+            &[row_for("cpu", None, Some(32))],
+            hw(),
+            6e9,
+            true,
+            "cached 2026-11-26",
+            true,
+            None,
+        );
+        assert!(!cpu.contains("--device gpu"), "{cpu}");
     }
 
     #[test]
@@ -283,7 +362,7 @@ mod tests {
         let Verdict::NeedsMore { short_bytes } = row(&capped).verdict else {
             panic!("{:?}", row(&capped).verdict)
         };
-        let text = render_recommend(&capped, hw(), 2e9, "cached", "2026-11-26", true, None);
+        let text = render_recommend(&capped, hw(), 2e9, false, "cached 2026-11-26", true, None);
         let shown = format!("needs {:.1} GB more", short_bytes as f64 / 1e9);
         assert!(text.contains(&shown), "{shown}\n{text}");
     }
@@ -292,7 +371,7 @@ mod tests {
     fn default_table_shows_picks_plus_two_per_tier() {
         let rows = recommend_report(&snapshot(), hw(), 64e9, None, Device::Cpu, None);
         let body = |all: bool| {
-            render_recommend(&rows, hw(), 64e9, "cached", "2026-11-26", all, None)
+            render_recommend(&rows, hw(), 64e9, true, "cached 2026-11-26", all, None)
                 .lines()
                 .filter(|line| line.contains(" tok/s"))
                 .count()
@@ -335,8 +414,8 @@ mod tests {
             &[row(Quant::Q4_K_M)],
             hw(),
             9e9,
-            "cached",
-            "2026-11-26",
+            true,
+            "cached 2026-11-26",
             false,
             None,
         );
@@ -349,8 +428,8 @@ mod tests {
             &[row(Quant::Q8_0)],
             hw(),
             9e9,
-            "cached",
-            "2026-11-26",
+            true,
+            "cached 2026-11-26",
             false,
             None,
         );
@@ -363,7 +442,7 @@ mod tests {
     #[test]
     fn nothing_fits_says_how_much_to_free() {
         let rows = recommend_report(&snapshot(), hw(), 0.05e9, None, Device::Cpu, None);
-        let text = render_recommend(&rows, hw(), 0.05e9, "cached", "2026-11-26", false, None);
+        let text = render_recommend(&rows, hw(), 0.05e9, true, "cached 2026-11-26", false, None);
         assert!(!text.contains("Next: attune tune --model"), "{text}");
         assert!(text.contains("Nothing fits"), "{text}");
     }
@@ -401,7 +480,15 @@ mod tests {
             row_for("gpu+cpu", Some(30), Some(49)),
             row_for("cpu", None, Some(32)),
         ];
-        let text = render_recommend(&rows, hw(), 6e9, "cached", "2026-11-26", true, Some(&gpu));
+        let text = render_recommend(
+            &rows,
+            hw(),
+            6e9,
+            true,
+            "cached 2026-11-26",
+            true,
+            Some(&gpu),
+        );
         assert!(text.contains("Runs on"), "{text}");
         assert!(text.contains("GPU RTX 4050 Laptop 5.8 GB"), "{text}");
         assert!(text.contains("GPU+CPU 30/49"), "{text}");
@@ -423,8 +510,8 @@ mod tests {
             &[row_for("cpu", None, Some(32))],
             hw(),
             6e9,
-            "cached",
-            "2026-11-26",
+            true,
+            "cached 2026-11-26",
             true,
             Some(&gpu),
         );
