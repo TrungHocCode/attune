@@ -565,19 +565,19 @@ pub fn dispatch(command: Command) -> Result<()> {
             refresh_catalog,
             verbose,
             json,
-        } => tune::run(
-            model.as_deref(),
-            params.as_deref(),
-            arch.as_deref(),
-            &quant,
-            &objective,
+        } => tune::run(tune::TuneOptions {
+            model: model.as_deref(),
+            params: params.as_deref(),
+            arch: arch.as_deref(),
+            quant: &quant,
+            objective: &objective,
             bandwidth_gbps,
             gflops,
             device,
             max_configs,
-            save.as_deref(),
-            name.as_deref(),
-            tune::VerifyArgs {
+            save: save.as_deref(),
+            name: name.as_deref(),
+            verify: tune::VerifyArgs {
                 enabled: verify,
                 top_k,
                 llama_cli: llama_cli.as_deref(),
@@ -585,18 +585,18 @@ pub fn dispatch(command: Command) -> Result<()> {
                 gen_tokens,
                 ctx,
             },
-            bench_json.as_deref(),
-            bench_quant.as_deref(),
+            bench_json: bench_json.as_deref(),
+            bench_quant: bench_quant.as_deref(),
             calibrate,
-            tune::RecommendArgs {
+            recommend: tune::RecommendArgs {
                 max_ram: max_ram.as_deref(),
                 all,
                 refresh_catalog,
             },
             json,
             verbose,
-            false,
-        ),
+            quiet: false,
+        }),
     }
 }
 

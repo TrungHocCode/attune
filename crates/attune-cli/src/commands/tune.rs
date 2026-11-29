@@ -129,6 +129,51 @@ pub struct RecommendArgs<'a> {
     pub refresh_catalog: bool,
 }
 
+/// Everything one `attune tune` run needs.
+///
+/// Grouped so [`run`] stays readable (and clippy's argument-count lint stays
+/// meaningful for functions that really do take a handful of values).
+pub struct TuneOptions<'a> {
+    /// `--model`: local GGUF, catalog id or `org/model`.
+    pub model: Option<&'a str>,
+    /// `--params`: manual parameter count when no model can be resolved.
+    pub params: Option<&'a str>,
+    /// `--arch`: architecture hint for `--params`.
+    pub arch: Option<&'a str>,
+    /// `--quant`: quant(s) to plan for.
+    pub quant: &'a str,
+    /// `--objective`: ranking objective.
+    pub objective: &'a str,
+    /// `--bandwidth-gbps`: measured/overridden memory bandwidth.
+    pub bandwidth_gbps: Option<f64>,
+    /// `--gflops`: measured/overridden FP32 peak.
+    pub gflops: Option<f64>,
+    /// `--device`: CPU, GPU or auto.
+    pub device: TuneDevice,
+    /// `--max-configs`: cap on the expanded grid.
+    pub max_configs: usize,
+    /// `--save`: where to write the winning profile.
+    pub save: Option<&'a Path>,
+    /// `--name`: profile name override.
+    pub name: Option<&'a str>,
+    /// `--verify` and its knobs.
+    pub verify: VerifyArgs<'a>,
+    /// `--bench-json`: saved bench report for calibration.
+    pub bench_json: Option<&'a Path>,
+    /// `--bench-quant`: quant the bench report measured.
+    pub bench_quant: Option<&'a str>,
+    /// `--calibrate`: fit the eta pair from `--bench-json`.
+    pub calibrate: bool,
+    /// Recommend-mode knobs.
+    pub recommend: RecommendArgs<'a>,
+    /// `--json`: machine-readable output.
+    pub json: bool,
+    /// `--verbose`: include pruned candidates.
+    pub verbose: bool,
+    /// Internal quiet mode used by `attune recommend`.
+    pub quiet: bool,
+}
+
 // Model resolution (`--model` / `--params`) is shared with `attune estimate`;
 // see `super::model` for the priority order and the one place that decides
 // where facts come from.
@@ -1059,19 +1104,19 @@ pub fn run_recommend(
     device: TuneDevice,
     json: bool,
 ) -> Result<()> {
-    run(
-        None,
-        None,
-        None,
-        RECOMMEND_QUANT,
-        RECOMMEND_OBJECTIVE,
-        None,
-        None,
+    run(TuneOptions {
+        model: None,
+        params: None,
+        arch: None,
+        quant: RECOMMEND_QUANT,
+        objective: RECOMMEND_OBJECTIVE,
+        bandwidth_gbps: None,
+        gflops: None,
         device,
-        RECOMMEND_MAX_CONFIGS,
-        None,
-        None,
-        VerifyArgs {
+        max_configs: RECOMMEND_MAX_CONFIGS,
+        save: None,
+        name: None,
+        verify: VerifyArgs {
             enabled: false,
             top_k: 2,
             llama_cli: None,
@@ -1079,42 +1124,43 @@ pub fn run_recommend(
             gen_tokens: None,
             ctx: None,
         },
-        None,
-        None,
-        false,
-        RecommendArgs {
+        bench_json: None,
+        bench_quant: None,
+        calibrate: false,
+        recommend: RecommendArgs {
             max_ram,
             all,
             refresh_catalog,
         },
         json,
-        false,
-        false,
-    )
+        verbose: false,
+        quiet: false,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    model: Option<&str>,
-    params: Option<&str>,
-    arch: Option<&str>,
-    quant: &str,
-    objective: &str,
-    bandwidth_gbps: Option<f64>,
-    gflops: Option<f64>,
-    device: TuneDevice,
-    max_configs: usize,
-    save: Option<&Path>,
-    name: Option<&str>,
-    verify: VerifyArgs<'_>,
-    bench_json: Option<&Path>,
-    bench_quant: Option<&str>,
-    calibrate: bool,
-    recommend_args: RecommendArgs<'_>,
-    json: bool,
-    verbose: bool,
-    quiet: bool,
-) -> Result<()> {
+pub fn run(options: TuneOptions<'_>) -> Result<()> {
+    let TuneOptions {
+        model,
+        params,
+        arch,
+        quant,
+        objective,
+        bandwidth_gbps,
+        gflops,
+        device,
+        max_configs,
+        save,
+        name,
+        verify,
+        bench_json,
+        bench_quant,
+        calibrate,
+        recommend: recommend_args,
+        json,
+        verbose,
+        quiet,
+    } = options;
+
     let recommend_mode = model.is_none() && params.is_none();
     let max_ram = recommend_args
         .max_ram
