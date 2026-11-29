@@ -85,14 +85,16 @@
     "ibm-granite",
     "ggml-org",
     "bartowski",
-    "unsloth"
+    "unsloth",
+    "thinkingmachines"
   ],
   "base_orgs": [
     "Qwen",
     "microsoft",
     "mistralai",
     "HuggingFaceTB",
-    "ibm-granite"
+    "ibm-granite",
+    "thinkingmachines"
   ],
   "per_publisher_limit": 100
 }

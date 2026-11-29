@@ -24,6 +24,7 @@ pub const TRUSTED_PUBLISHERS: &[&str] = &[
     "ggml-org",
     "bartowski",
     "unsloth",
+    "thinkingmachines",
 ];
 
 /// Only llama.cpp builds from the official release feed may be installed.
