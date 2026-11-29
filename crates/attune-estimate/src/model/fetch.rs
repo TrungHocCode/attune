@@ -464,7 +464,8 @@ struct RawConfig {
     num_key_value_heads: Option<u32>,
     #[serde(default)]
     head_dim: Option<u32>,
-    #[serde(default)]
+    /// LFM2 calls the feed-forward width `block_ff_dim`; accept both names.
+    #[serde(default, alias = "block_ff_dim")]
     intermediate_size: Option<u32>,
     #[serde(default)]
     vocab_size: Option<u32>,
@@ -506,6 +507,27 @@ mod tests {
         "tie_word_embeddings": true,
         "vocab_size": 151936
     }"#;
+
+    /// LFM2 publishes the feed-forward width as `block_ff_dim` instead of the
+    /// Llama-style `intermediate_size`.
+    const LFM2_FF_DIM: &str = r#"{
+        "block_ff_dim": 12288,
+        "hidden_size": 2048,
+        "max_position_embeddings": 128000,
+        "model_type": "lfm2",
+        "num_attention_heads": 32,
+        "num_hidden_layers": 16,
+        "num_key_value_heads": 8,
+        "vocab_size": 65536
+    }"#;
+
+    #[test]
+    fn accepts_the_lfm2_block_ff_dim_alias() {
+        let config = parse_config_json(LFM2_FF_DIM).expect("LFM2 config without intermediate_size");
+        assert_eq!(config.n_layer, 16);
+        assert_eq!(config.n_kv_heads, 8);
+        assert!(config.params > 0);
+    }
 
     #[test]
     fn hf_config_cache_lives_in_home() {
