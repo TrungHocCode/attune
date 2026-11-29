@@ -574,7 +574,7 @@ mod tests {
           "models": [{
             "id": "inkling-2-mini", "display": "Inkling 2 Mini",
             "publisher": "thinkingmachines", "license": "apache-2.0",
-            "gated": false, "params": 26400000000,
+            "gated": false, "params": 26070390272,
             "arch": {
               "n_layer": 24, "n_kv_heads": 8, "head_dim": 128,
               "kv_layers": {
