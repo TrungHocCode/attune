@@ -10,7 +10,8 @@ use crate::Profile;
 ///
 /// Emits `-m`, `-c`, `-b`, `--ubatch-size`, `-t`, `-tb`, `--cache-type-k`,
 /// `--cache-type-v`, `--numa`, `-fa` (when enabled), `--no-mmap` (when mmap is
-/// off), `--mlock` (when enabled) and `-ngl`.
+/// off), `--mlock` (when enabled), `-ngl` and, when the profile carries a
+/// sampling block, `--temp`, `--top-p`, `--top-k` and `--repeat-penalty`.
 ///
 /// `compute_config.cpu_affinity` is intentionally not mapped here: the stored
 /// value may be either a mask or a range, and choosing between `--cpu-mask`
@@ -31,7 +32,7 @@ pub fn to_llama_args(profile: &Profile) -> Vec<String> {
 pub fn to_llama_args_with_device(profile: &Profile, device_id: Option<&str>) -> Vec<String> {
     let load = &profile.load_config;
     let compute = &profile.compute_config;
-    let mut args = Vec::with_capacity(28);
+    let mut args = Vec::with_capacity(36);
 
     push_pair(&mut args, "-m", &profile.model.path);
     push_pair(&mut args, "-c", load.n_ctx);
@@ -53,6 +54,15 @@ pub fn to_llama_args_with_device(profile: &Profile, device_id: Option<&str>) -> 
     }
     push_pair(&mut args, "-ngl", load.n_gpu_layers);
 
+    // Sampling is opt-in: an absent block leaves llama-server's own defaults
+    // untouched instead of pinning the stored values.
+    if let Some(sampling) = &profile.sampling_defaults {
+        push_pair(&mut args, "--temp", sampling.temperature);
+        push_pair(&mut args, "--top-p", sampling.top_p);
+        push_pair(&mut args, "--top-k", sampling.top_k);
+        push_pair(&mut args, "--repeat-penalty", sampling.repeat_penalty);
+    }
+
     if load.n_gpu_layers > 0 {
         push_pair(&mut args, "--fit", "off");
         push_pair(&mut args, "-np", 1);
@@ -72,7 +82,7 @@ fn push_pair(args: &mut Vec<String>, flag: &str, value: impl ToString) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{ComputeConfig, LoadConfig, ModelConfig};
+    use crate::schema::{ComputeConfig, LoadConfig, ModelConfig, SamplingDefaults};
 
     fn best_config_profile() -> Profile {
         Profile {
@@ -205,5 +215,43 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "-fa"));
         assert_eq!(args[args.len() - 1], "0");
         assert_eq!(args[args.len() - 2], "-ngl");
+    }
+
+    #[test]
+    fn sampling_defaults_map_to_server_flags() {
+        let mut profile = best_config_profile();
+        profile.load_config.n_gpu_layers = 0;
+        profile.sampling_defaults = Some(SamplingDefaults {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 20,
+            repeat_penalty: 1.2,
+        });
+
+        let args = to_llama_args(&profile);
+        assert_eq!(
+            &args[args.len() - 8..],
+            [
+                "--temp",
+                "0.7",
+                "--top-p",
+                "0.9",
+                "--top-k",
+                "20",
+                "--repeat-penalty",
+                "1.2"
+            ]
+        );
+    }
+
+    #[test]
+    fn absent_sampling_defaults_emit_no_flags() {
+        let args = to_llama_args(&Profile::default());
+        for flag in ["--temp", "--top-p", "--top-k", "--repeat-penalty"] {
+            assert!(
+                !args.iter().any(|arg| arg == flag),
+                "{flag} must not be emitted without a sampling block"
+            );
+        }
     }
 }

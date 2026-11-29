@@ -92,7 +92,7 @@ pub fn from_best(
             n_threads_batch: config.n_threads,
             cpu_affinity: config.cpu_affinity.clone(),
         },
-        sampling_defaults: attune_profile::SamplingDefaults::default(),
+        sampling_defaults: Some(attune_profile::SamplingDefaults::default()),
         expected_performance: attune_profile::ExpectedPerformance {
             ttft_ms,
             tpot_ms: tpot_ms_from_tps(decode_tps),
