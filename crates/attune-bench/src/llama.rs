@@ -649,6 +649,43 @@ pub fn parse_perf(stderr: &str) -> Option<PerfSummary> {
     }
 }
 
+/// Pure: scrape llama.cpp's own compute-buffer size out of a verbose log.
+///
+/// Recent builds print one or more lines shaped like
+/// `llama_context: compute buffer size = 375.00 MiB` (a GPU backend may add a
+/// device-prefixed twin such as `Vulkan0 compute buffer size = …`). The value
+/// is the size of the largest reported buffer: on a single-device run that is
+/// the GPU buffer the VRAM fit cares about, and taking the maximum keeps a
+/// smaller CPU-side buffer from under-reporting it. Returns `None` when no
+/// such line exists or the value is unusable, so callers keep their documented
+/// estimate instead of inventing precision.
+pub fn parse_compute_buffer_bytes(stderr: &str) -> Option<f64> {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let mut best: Option<f64> = None;
+    for line in stderr.lines() {
+        let lowered = line.to_ascii_lowercase();
+        if !lowered.contains("compute buffer size") {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        for (idx, field) in fields.iter().enumerate() {
+            let field = field.trim_end_matches(',');
+            if field != "MiB" || idx == 0 {
+                continue;
+            }
+            let Ok(mib) = fields[idx - 1].trim_end_matches(',').parse::<f64>() else {
+                continue;
+            };
+            if !mib.is_finite() || mib <= 0.0 {
+                continue;
+            }
+            let bytes = mib * MIB;
+            best = Some(best.map_or(bytes, |prev| prev.max(bytes)));
+        }
+    }
+    best
+}
+
 /// Pure: `... = 1234.56 ms / 24 tokens ( ... )` → `(1234.56, 24)`.
 ///
 /// Anchored on the `ms` unit and the `/` separator rather than on fixed column
@@ -1112,6 +1149,30 @@ token,   197.87 tokens per second)
         assert_eq!(perf.prompt_tokens, 40);
         assert!((perf.eval_ms - 35.38).abs() < 1e-9);
         assert_eq!(perf.eval_tokens, 8);
+    }
+
+    #[test]
+    fn parse_compute_buffer_reads_the_largest_reported_buffer() {
+        let log = "\
+llama_context: compute buffer size = 128.00 MiB
+llama_context: Vulkan0 compute buffer size = 375.50 MiB
+llama_context: CPU compute buffer size = 12.25 MiB
+";
+        let bytes = parse_compute_buffer_bytes(log).expect("buffer line");
+        assert!((bytes - 375.5 * 1024.0 * 1024.0).abs() < 1e-6, "{bytes}");
+    }
+
+    #[test]
+    fn parse_compute_buffer_ignores_absent_or_bad_lines() {
+        assert_eq!(parse_compute_buffer_bytes(""), None);
+        assert_eq!(
+            parse_compute_buffer_bytes("llama_context: compute buffer size = n/a MiB"),
+            None
+        );
+        assert_eq!(
+            parse_compute_buffer_bytes("llama_context: compute buffer size = 0.00 MiB"),
+            None
+        );
     }
 
     #[test]

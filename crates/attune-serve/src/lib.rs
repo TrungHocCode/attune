@@ -28,6 +28,7 @@
 
 pub mod chat;
 pub mod launcher;
+pub mod measure;
 pub mod metrics;
 pub mod profiles;
 pub mod proxy;
@@ -39,6 +40,10 @@ pub use launcher::{
     fingerprint_of, fingerprint_of_gpu, launch, plan_serve, prepare_profile, resolve_model_file,
     DownloadConsent, Measurement, PreparedProfile, ReadyReport, ServeDevice, ServeOptions,
     ServePlan, Serving, CPU_OVERRIDE_NOTE, CPU_PROFILE_ON_GPU, NO_GPU_BUILD,
+};
+pub use measure::{
+    measure_server_e2e, ServerE2eResult, ServerMeasureConfig, SERVER_LOAD_TIMEOUT,
+    SERVER_REQUEST_TIMEOUT,
 };
 pub use profiles::{profiles_dir, record_measured, resolve_profile};
 pub use server::{check_listen, Proxy, ProxyConfig};

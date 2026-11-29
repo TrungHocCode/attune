@@ -35,7 +35,9 @@ use anyhow::{Context, Result};
 use attune_bench::bandwidth::{FullBandwidthResult, ReadResult};
 use attune_bench::e2e::{preflight, run_e2e, E2eConfig, E2eResult};
 use attune_bench::flops::{FlopsResult, WARMUP_PASSES as FLOPS_WARMUP_PASSES};
-use attune_bench::gpu::{list_devices, pick_device, GpuE2eResult};
+use attune_bench::gpu::{
+    list_devices, pick_device, run_llama_bench_prefill, GpuE2eResult, GpuExtras, ServerSample,
+};
 use attune_bench::llama::{probe_model, resolve_llama_cli, LlamaProbeReport, LOAD_TIMEOUT};
 use attune_bench::monitor::ResourceStats;
 use attune_bench::{run_full, run_quick, BandwidthReport, BenchReport};
@@ -56,6 +58,10 @@ struct GpuBench {
     build: String,
     cfg: E2eConfig,
     device_name: Option<String>,
+    /// `llama-bench` from the same managed build, when installed.
+    bench_bin: Option<PathBuf>,
+    /// `llama-server` from the same managed build, when installed.
+    server_bin: Option<PathBuf>,
 }
 
 fn print_pretty_quick(result: &ReadResult) {
@@ -248,8 +254,12 @@ fn print_pretty_gpu(gpu: &GpuE2eResult) {
         (Some(eta), Some(theoretical)) => format!(" (eta {eta:.2} of {theoretical:.0})"),
         _ => String::new(),
     };
+    let source = gpu
+        .decode_source
+        .as_deref()
+        .map_or(String::new(), |source| format!(" [{source} decode]"));
     println!(
-        "GPU e2e ({}, {}{}): decode {:.1} tok/s, prefill {:.0} tok/s -> effective VRAM {:.0} GB/s{}",
+        "GPU e2e ({}, {}{}): decode {:.1} tok/s, prefill {:.0} tok/s (TTFT-derived) -> effective VRAM {:.0} GB/s{}{source}",
         gpu.build,
         gpu.device,
         name,
@@ -258,6 +268,25 @@ fn print_pretty_gpu(gpu: &GpuE2eResult) {
         gpu.effective_vram_gbps,
         eta,
     );
+    if let Some(pp) = gpu.measured_prefill_tps {
+        println!("GPU prefill (llama-bench -p 512): {pp:.0} tok/s (measured pp)");
+    }
+    if let Some(buffer) = gpu.compute_buffer_bytes {
+        println!(
+            "GPU compute buffer: {:.0} MiB (measured from the verbose log)",
+            buffer / (1024.0 * 1024.0)
+        );
+    }
+    if let Some(server) = gpu.server.as_ref() {
+        println!(
+            "GPU server e2e (llama-server): decode {:.1} tok/s, prefill {:.0} tok/s, TTFT {:.1} ms ({} prompt / {} gen tokens)",
+            server.decode_tps,
+            server.prefill_tps,
+            server.ttft_ms,
+            server.prompt_tokens,
+            server.eval_tokens,
+        );
+    }
 }
 
 /// Resolve `llama-cli` and load `model` through it (the slice-5 smoke
@@ -371,11 +400,15 @@ fn prepare_gpu_bench(
     let mut cfg = make_e2e_config(model, prompt_tokens, gen_tokens, ctx_size, threads);
     cfg.n_gpu_layers = Some(999);
     cfg.device = Some(device);
+    let bench_bin = attune_fetch::find_installed_variant(&home, "llama-bench", build);
+    let server_bin = attune_fetch::find_installed_variant(&home, "llama-server", build);
     Ok(GpuBench {
         cli,
         build: build.to_string(),
         cfg,
         device_name,
+        bench_bin,
+        server_bin,
     })
 }
 
@@ -576,13 +609,68 @@ pub fn run(
             .device_name
             .as_deref()
             .and_then(attune_estimate::gpu_bandwidth_gbps);
-        report.gpu = Some(GpuE2eResult::from_e2e(
+        // #17: a direct llama-bench prefill next to the TTFT-derived figure.
+        let measured_prefill_tps = match gpu.bench_bin.as_deref() {
+            Some(bin) => match run_llama_bench_prefill(
+                bin,
+                model_path,
+                gpu.cfg.device.as_deref(),
+                gpu.cfg.effective_prompt_tokens() as u32,
+                3,
+            ) {
+                Ok(tps) => Some(tps),
+                Err(err) => {
+                    if !json {
+                        eprintln!("GPU prefill (llama-bench) skipped: {err}");
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
+        // #18: the same harness `attune serve` runs, so eta_gpu reflects the
+        // server path instead of only llama-cli.
+        let server = match gpu.server_bin.as_deref() {
+            Some(bin) => {
+                let cfg = attune_serve::ServerMeasureConfig {
+                    model: model_path.to_path_buf(),
+                    n_gpu_layers: 999,
+                    device: gpu.cfg.device.clone(),
+                    ctx_size: gpu.cfg.ctx_size(),
+                    prompt_tokens: gpu.cfg.effective_prompt_tokens(),
+                    gen_tokens: gpu.cfg.gen_tokens(),
+                    threads: (gpu.cfg.threads > 0).then_some(gpu.cfg.threads),
+                };
+                match attune_serve::measure_server_e2e(bin, &cfg) {
+                    Ok(result) => Some(ServerSample {
+                        decode_tps: result.decode_tps,
+                        prefill_tps: result.prefill_tps,
+                        ttft_ms: result.ttft_ms,
+                        prompt_tokens: result.prompt_tokens,
+                        eval_tokens: result.eval_tokens,
+                    }),
+                    Err(err) => {
+                        if !json {
+                            eprintln!("GPU server measurement skipped: {err}");
+                        }
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        report.gpu = Some(GpuE2eResult::from_e2e_with(
             e2e_block,
             gpu.cfg.device.clone().unwrap_or_default(),
             gpu.device_name.clone(),
             &gpu.build,
             weight_bytes,
             theoretical_vram_gbps,
+            GpuExtras {
+                measured_prefill_tps,
+                compute_buffer_bytes: e2e_block.compute_buffer_bytes,
+                server,
+            },
         ));
     }
     let bw_value = bandwidth_value(&report.bandwidth, &report.flops);
