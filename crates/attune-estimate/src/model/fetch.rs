@@ -449,7 +449,7 @@ fn layer_kinds_from_config(raw: &RawConfig) -> Option<Vec<LayerKind>> {
     }
 
     let indices = raw.local_layer_ids.as_deref()?;
-    if indices.is_empty() || indices.len() >= raw.num_hidden_layers as usize {
+    if indices.is_empty() || indices.len() > raw.num_hidden_layers as usize {
         return None;
     }
     let mut kinds = vec![LayerKind::Full; raw.num_hidden_layers as usize];
@@ -948,6 +948,34 @@ mod tests {
         // 128-expert MoE must still fit in RAM/VRAM: active < total.
         let active = config.active_params.expect("MoE active count");
         assert!(active < config.params, "{active} vs {}", config.params);
+    }
+
+    #[test]
+    fn all_sliding_local_layer_ids_keep_the_hybrid_mix() {
+        let text = r#"{
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "vocab_size": 32000,
+            "num_attention_heads": 8,
+            "num_hidden_layers": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "local_layer_ids": [0, 1, 2, 3]
+        }"#;
+        let config = parse_config_json(text).expect("all-sliding config");
+        assert_eq!(
+            config.kv_layers,
+            Some(KvLayerMix {
+                full: 0,
+                sliding: 4,
+                conv: 0,
+                loops: None,
+            })
+        );
+        assert_eq!(
+            crate::model::kv_bytes_per_token(&config.arch()),
+            2.0 * 1.0 * 2.0 * 64.0 * 2.0
+        );
     }
 
     #[test]
