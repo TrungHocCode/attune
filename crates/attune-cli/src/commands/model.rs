@@ -222,21 +222,23 @@ fn unknown_model_hint(catalog: &Catalog, name: &str) -> String {
     } else {
         format!("close ids: {}", suggestions.join(", "))
     };
-    format!("{close}; or pass a Hugging Face id like `org/model`, or --params <SIZE> --arch <NAME>")
+    format!(
+        "{close}; publishers outside the catalog allow-list work through their explicit \
+         `org/model` Hugging Face id (any repo), or use --params <SIZE> --arch <NAME>"
+    )
 }
 
 /// Probe an existing `.gguf` file: facts plus its real on-disk size.
 fn resolve_gguf(name: &str, path: &Path) -> Result<ModelResolution> {
-    let probe = probe_gguf_file(path)
-        .map_err(|err| anyhow!("failed to probe {}: {err}", path.display()))?;
+    let shown = attune_profile::display_path(path);
+    let probe = probe_gguf_file(path).map_err(|err| anyhow!("failed to probe {shown}: {err}"))?;
     let params = probe.params().ok_or_else(|| {
         anyhow!(
-            "{} has no general.parameter_count and no catalog match; use --params <SIZE> --arch <NAME> instead of --model",
-            path.display()
+            "{shown} has no general.parameter_count and no catalog match; use --params <SIZE> --arch <NAME> instead of --model"
         )
     })?;
     let weight_bytes = fs::metadata(path)
-        .map_err(|err| anyhow!("failed to stat {}: {err}", path.display()))?
+        .map_err(|err| anyhow!("failed to stat {shown}: {err}"))?
         .len();
     let arch = probe.arch;
     let mut warnings = Vec::new();
@@ -248,7 +250,7 @@ fn resolve_gguf(name: &str, path: &Path) -> Result<ModelResolution> {
     }
     Ok(ModelResolution {
         label: name.to_string(),
-        display: name.to_string(),
+        display: shown,
         params,
         arch,
         kv_per_token: arch.map_or(0.0, |arch| kv_bytes_per_token(&arch)),
@@ -396,6 +398,7 @@ mod tests {
         assert!(message.contains("not-a-model"), "message: {message}");
         assert!(message.contains("no close ids"), "message: {message}");
         assert!(message.contains("`org/model`"), "message: {message}");
+        assert!(message.contains("allow-list"), "message: {message}");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! `--api-key` / `ATTUNE_API_KEY` is enforced by the proxy, and a non-loopback
 //! `--listen` without a key is refused by `Proxy::bind`.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -229,8 +229,15 @@ pub fn run(
     if json {
         println!("{}", serde_json::to_string(&running.ready_report())?);
     } else {
+        // A redirected stream has no Unicode guarantee (legacy Windows code
+        // pages mangle `…`), so keep the terminal glyph and fall back to ASCII.
+        let ellipsis = if std::io::stdout().is_terminal() {
+            "\u{2026}"
+        } else {
+            "..."
+        };
         println!(
-            "Serving on {} \u{2026} upstream {} health OK ({:.1}s)",
+            "Serving on {} {ellipsis} upstream {} health OK ({:.1}s)",
             running.device_label(),
             running.upstream(),
             running.health_elapsed().as_secs_f64()

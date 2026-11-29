@@ -47,6 +47,9 @@ Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
    ```
    If you changed dependencies, also run `cargo audit` (`cargo install cargo-audit --locked`).
    CI runs it on every PR.
+   On PowerShell, a successful native command can still print a red
+   `NativeCommandError` when it writes to stderr; judge the result by
+   `$LASTEXITCODE` (`0` is success), or capture with `2>&1 | Out-String`.
 6. **Commit** with [Conventional Commits](https://www.conventionalcommits.org/):
    `type(scope): subject` (e.g. `feat(hal): detect SIMD via raw-cpuid`).
    Allowed types: `feat|fix|chore|docs|refactor|test|perf|ci|build`.

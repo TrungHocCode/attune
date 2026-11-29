@@ -42,6 +42,11 @@ The installer downloads the latest release, checks its SHA-256, puts `attune` in
 Windows SmartScreen may warn the first time, because the binary is not code-signed yet.
 Run the same line again to upgrade.
 
+> **PowerShell note:** native tools sometimes write progress to stderr, which
+> Windows PowerShell can surface as a red `NativeCommandError` even on success.
+> Trust `$LASTEXITCODE` (`0` means success), and if you need clean output for a
+> log or script, use `attune detect 2>&1 | Out-String`.
+
 **2. See which models suit this machine:**
 
 ```powershell
@@ -49,17 +54,20 @@ attune recommend
 ```
 
 ```
-Machine: RAM 35.8 GB/s, 7.3 GB for models · catalog 2026-11-27 (cached) · GPU NVIDIA GeForce RTX 4050 Laptop GPU 5.8 GB
+Machine: RAM 35.8 GB/s, 7.3 GB for models (free now) · catalog cached 2026-11-27 · GPU NVIDIA GeForce RTX 4050 Laptop GPU 5.8 GB
 
-  Model                          Quant    Download    RAM     Speed  First reply  Runs on        Fit
-★ Ministral 3 14B Reasoning 2512 q4_k_m     8.2 GB  3.8 GB   8.4 tok/s     1.2 s  GPU+CPU 25/40  ✅
-• granite 4.2 3b                 q4_k_m     2.2 GB  0.2 GB  71.2 tok/s     0.2 s  GPU            ✅
-  Qwen2 7B Instruct              q4_k_m     4.7 GB  0.3 GB  34.6 tok/s     0.5 s  GPU            ✅
+  Model                      Quant    Download    RAM      Speed  First reply  Runs on        Fit
+★ granite 4.0 1b             q4_k_m     1.0 GB   0.1 GB  134.6 tok/s        0.1 s  GPU            ✅
+• Ministral 3 14B Reasoni... q4_k_m     8.2 GB   3.8 GB    8.4 tok/s        1.2 s  GPU+CPU 25/40  ✅
+• granite 4.2 3b             q4_k_m     2.2 GB   0.2 GB   71.2 tok/s        0.2 s  GPU            ✅
   ...
-Next: attune run ministral-3-14b-reasoning-2512
+Next: attune run granite-4.0-1b
 ```
 
-On a machine without a GPU, the `Runs on` column says `CPU`, and speeds are about 4–5× lower for models that would fit on a GPU.
+`★` is the fastest model that fits; `•` is the best of each size tier. On a machine
+without a GPU, the `Runs on` column says `CPU`, and speeds are about 4–5× lower for
+models that would fit on a GPU. The RAM figure is probed fresh each run, hence the
+`(free now)` label.
 
 
 **3. Run it and chat:**

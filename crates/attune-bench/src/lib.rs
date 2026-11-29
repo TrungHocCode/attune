@@ -112,10 +112,13 @@ pub const SCHEMA: &str = "attune-bench/1";
 pub struct BenchReport {
     /// Always [`SCHEMA`].
     pub schema: String,
-    /// `"quick"` or `"full"`. Discriminates the `bandwidth` shape.
+    /// `"quick"`, `"full"`, or `"gpu"` (GPU-only calibration run). Discriminates
+    /// the `bandwidth` shape.
     pub mode: String,
-    /// Kernel-level bandwidth numbers, shaped according to `mode`.
-    pub bandwidth: BandwidthReport,
+    /// Kernel-level bandwidth numbers, shaped according to `mode`. `None` for
+    /// a GPU-only run, which skips the CPU kernels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth: Option<BandwidthReport>,
     /// FP32 FMA throughput. `None` in quick mode (the sweep is skipped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flops: Option<flops::FlopsResult>,
@@ -184,13 +187,32 @@ pub fn run_quick() -> Result<BenchReport, BenchError> {
     Ok(BenchReport {
         schema: SCHEMA.to_string(),
         mode: "quick".to_string(),
-        bandwidth: BandwidthReport::Quick(result),
+        bandwidth: Some(BandwidthReport::Quick(result)),
         flops: None,
         int8: None,
         resources: None,
         e2e: None,
         gpu: None,
     })
+}
+
+/// Wrap a completed GPU e2e run as a report without running the CPU kernels.
+///
+/// `attune bench --device gpu --model …` only feeds GPU calibration, so the
+/// read/write/copy and FLOPS sweeps would add minutes and duplicate the
+/// decode line for no gain. The resulting report has `mode: "gpu"` and no
+/// `bandwidth` block; older CPU reports keep their shape.
+pub fn gpu_only(e2e: e2e::E2eResult) -> BenchReport {
+    BenchReport {
+        schema: SCHEMA.to_string(),
+        mode: "gpu".to_string(),
+        bandwidth: None,
+        flops: None,
+        int8: None,
+        resources: None,
+        e2e: Some(e2e),
+        gpu: None,
+    }
 }
 
 /// One-shot orchestrator for the full bench: bandwidth sweep + FP32 FLOPS
@@ -230,7 +252,7 @@ pub fn run_full(
     Ok(BenchReport {
         schema: SCHEMA.to_string(),
         mode: "full".to_string(),
-        bandwidth: BandwidthReport::Full(bandwidth_result),
+        bandwidth: Some(BandwidthReport::Full(bandwidth_result)),
         flops: bandwidth_result.flops,
         int8: Some(int8_result),
         resources: bandwidth_result.resources,
@@ -364,7 +386,7 @@ mod tests {
         let report = BenchReport {
             schema: SCHEMA.to_string(),
             mode: "quick".to_string(),
-            bandwidth: quick_bandwidth(),
+            bandwidth: Some(quick_bandwidth()),
             flops: None,
             int8: None,
             resources: None,
@@ -387,7 +409,7 @@ mod tests {
         let report = BenchReport {
             schema: SCHEMA.to_string(),
             mode: "full".to_string(),
-            bandwidth: full_bandwidth_value(),
+            bandwidth: Some(full_bandwidth_value()),
             flops: Some(sample_flops()),
             int8: None,
             resources: Some(sample_resources()),
@@ -410,7 +432,7 @@ mod tests {
         let report = BenchReport {
             schema: SCHEMA.to_string(),
             mode: "full".to_string(),
-            bandwidth: full_bandwidth_value(),
+            bandwidth: Some(full_bandwidth_value()),
             flops: Some(sample_flops()),
             int8: None,
             resources: Some(sample_resources()),
@@ -462,7 +484,7 @@ mod tests {
         let report = BenchReport {
             schema: SCHEMA.to_string(),
             mode: "full".to_string(),
-            bandwidth: full_bandwidth_value(),
+            bandwidth: Some(full_bandwidth_value()),
             flops: Some(sample_flops()),
             int8: None,
             resources: Some(sample_resources()),
@@ -495,7 +517,7 @@ mod tests {
         let report = BenchReport {
             schema: SCHEMA.to_string(),
             mode: "full".to_string(),
-            bandwidth: full_bandwidth_value(),
+            bandwidth: Some(full_bandwidth_value()),
             flops: None,
             int8: None,
             resources: None,
@@ -516,7 +538,7 @@ mod tests {
         let report = BenchReport {
             schema: SCHEMA.to_string(),
             mode: "full".to_string(),
-            bandwidth: full_bandwidth_value(),
+            bandwidth: Some(full_bandwidth_value()),
             flops: None,
             int8: None,
             resources: None,
@@ -535,6 +557,21 @@ mod tests {
                 "missing {key}: {json}"
             );
         }
+    }
+
+    #[test]
+    fn gpu_only_report_skips_bandwidth_and_keeps_e2e() {
+        let report = gpu_only(sample_e2e());
+        assert_eq!(report.mode, "gpu");
+        assert!(report.bandwidth.is_none());
+        assert!(report.flops.is_none());
+        assert!(report.int8.is_none());
+        assert!(report.resources.is_none());
+        let json = serde_json::to_string(&report).expect("serialize BenchReport");
+        assert!(!json.contains("\"bandwidth\""), "{json}");
+        assert!(json.contains("\"e2e\""), "{json}");
+        let back: BenchReport = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, report);
     }
 
     #[test]

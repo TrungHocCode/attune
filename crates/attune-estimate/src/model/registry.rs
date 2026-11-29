@@ -301,6 +301,17 @@ impl CatalogOrigin {
             Self::Snapshot => "built-in, offline",
         }
     }
+
+    /// Footer label plus the catalog generation date (`cached 2026-11-27`),
+    /// so a cached list is never mistaken for a fresh one. The date is
+    /// omitted only when the catalog did not carry one.
+    pub fn label_with_date(self, date: &str) -> String {
+        if date.is_empty() {
+            self.label().to_string()
+        } else {
+            format!("{} {date}", self.label())
+        }
+    }
 }
 
 /// A catalog plus where it came from.

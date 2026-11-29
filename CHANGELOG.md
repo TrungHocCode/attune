@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 Prediction honesty batch: predictions now say which device they model, use llama.cpp's measured compute buffer and direct prefill when a GPU bench supplies them, and calibrate `eta_gpu` from the same `llama-server` harness `serve` runs instead of only `llama-cli`.
 
+### Changed
+- **First-run UX papercuts.** `recommend` stars the fastest model that fits instead of the heaviest tier, truncates long names so columns stay aligned, shows the catalog date (`cached 2026-11-27`), names the GPU calibration path when GPU rows exist, and labels RAM budgets as `(free now)` in `detect`/`recommend`/`tune`/`estimate`.
+- **`bench --quick` names the next step** (CPU and, when present, GPU), and `bench --device gpu` skips the CPU kernels and prints one GPU decode line instead of running the full bench and repeating the e2e line.
+- **Portable path and redirect output.** Model paths render with `/` on Windows, `serve` falls back to ASCII `...` when stdout is redirected, and the unknown-model hint explains that non-allow-list publishers work through their `org/model` id (documented in `catalog/README.md`).
+
 ### Added
 - **`estimate --device auto|cpu|gpu`.** `gpu` predicts the GPU/CPU layer split from the existing split model and fails with a fix hint when no GPU is usable; `auto` predicts both and picks the faster one, saying which. Human output and `EstimateInputs`/JSON carry a `Device:` label plus a `gpu` plan block (adapter, layers, prefill source).
 - **Measured VRAM fit.** `bench --device gpu` parses llama.cpp's own `compute buffer size = … MiB` from the verbose e2e log and stores it; `tune` and `estimate` use it instead of the 150 MiB + 0.05 MiB/token estimate when present. Every GPU report carries `vram_fit` with `free − needed = margin`, and `tune --verbose` prints that margin per config.

@@ -194,6 +194,21 @@ impl ModelSource {
 /// profile works on machines with different home dirs.
 pub const HOME_PREFIX: &str = "~/.attune/";
 
+/// Render a path for humans with portable `/` separators.
+///
+/// Catalog paths already use `~/.attune/models/...`, while Windows
+/// `Path::display()` uses `\`; mixing both in one report looks broken and is
+/// awkward to copy. Windows accepts `/`, so normalizing is safe there. Unix
+/// paths are left untouched because `\` can be a legal filename character.
+pub fn display_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
+    }
+}
+
 /// Expand a leading [`HOME_PREFIX`] against `home`; any other path is kept.
 pub fn expand_home(path: &str, home: &std::path::Path) -> std::path::PathBuf {
     match path.strip_prefix(HOME_PREFIX) {
@@ -672,6 +687,17 @@ mod error_display_tests {
         // Profiles without a source keep omitting the key.
         let plain = Profile::default().to_json_string().expect("ser");
         assert!(!plain.contains("\"source\""));
+    }
+
+    #[test]
+    fn display_path_uses_forward_slashes_on_windows() {
+        let path = std::path::Path::new("models/x.gguf");
+        assert_eq!(display_path(path), "models/x.gguf");
+        #[cfg(windows)]
+        assert_eq!(
+            display_path(std::path::Path::new(r"C:\models\x.gguf")),
+            "C:/models/x.gguf"
+        );
     }
 
     #[test]
