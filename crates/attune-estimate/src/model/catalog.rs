@@ -50,6 +50,7 @@ pub const MODEL_CATALOG: &[ModelEntry] = &[
             n_layer: 42,
             n_kv_heads: 8,
             head_dim: 256,
+            kv_layers: None,
         },
         quants: ALL_QUANTS,
         // config.json max_position_embeddings=8192.
@@ -68,6 +69,7 @@ pub const MODEL_CATALOG: &[ModelEntry] = &[
             n_layer: 30,
             n_kv_heads: 3,
             head_dim: 64,
+            kv_layers: None,
         },
         quants: ALL_QUANTS,
         // config.json max_position_embeddings=8192.
@@ -86,6 +88,7 @@ pub const MODEL_CATALOG: &[ModelEntry] = &[
             n_layer: 32,
             n_kv_heads: 5,
             head_dim: 64,
+            kv_layers: None,
         },
         quants: ALL_QUANTS,
         // config.json max_position_embeddings=8192.
@@ -103,6 +106,7 @@ pub const MODEL_CATALOG: &[ModelEntry] = &[
             n_layer: 32,
             n_kv_heads: 8,
             head_dim: 128,
+            kv_layers: None,
         },
         quants: ALL_QUANTS,
         // config.json max_position_embeddings=131072.
@@ -120,6 +124,7 @@ pub const MODEL_CATALOG: &[ModelEntry] = &[
             n_layer: 80,
             n_kv_heads: 8,
             head_dim: 128,
+            kv_layers: None,
         },
         quants: ALL_QUANTS,
         // config.json max_position_embeddings=131072.
@@ -138,6 +143,7 @@ pub const MODEL_CATALOG: &[ModelEntry] = &[
             n_layer: 32,
             n_kv_heads: 8,
             head_dim: 128,
+            kv_layers: None,
         },
         quants: ALL_QUANTS,
         // config.json max_position_embeddings=131072.
@@ -155,6 +161,7 @@ pub const MODEL_CATALOG: &[ModelEntry] = &[
             n_layer: 32,
             n_kv_heads: 8,
             head_dim: 128,
+            kv_layers: None,
         },
         quants: ALL_QUANTS,
         // config.json max_position_embeddings=32768.
@@ -172,6 +179,7 @@ pub const MODEL_CATALOG: &[ModelEntry] = &[
             n_layer: 28,
             n_kv_heads: 4,
             head_dim: 128,
+            kv_layers: None,
         },
         quants: ALL_QUANTS,
         // Qwen2.5 card: 131072 tokens with YaRN (config.json native max is
@@ -190,6 +198,7 @@ pub const MODEL_CATALOG: &[ModelEntry] = &[
             n_layer: 48,
             n_kv_heads: 8,
             head_dim: 128,
+            kv_layers: None,
         },
         quants: ALL_QUANTS,
         // Qwen2.5 card: 131072 tokens with YaRN (config.json native max is
@@ -208,6 +217,7 @@ pub const MODEL_CATALOG: &[ModelEntry] = &[
             n_layer: 36,
             n_kv_heads: 8,
             head_dim: 128,
+            kv_layers: None,
         },
         quants: ALL_QUANTS,
         // Qwen3-8B card: 32768-token native context (131072 with YaRN).

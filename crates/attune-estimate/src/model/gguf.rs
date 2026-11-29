@@ -32,7 +32,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 
 use super::catalog::{ModelEntry, MODEL_CATALOG};
-use super::Arch;
+use super::{Arch, KvLayerMix};
 use crate::EstimateError;
 
 /// Hard cap on how many header bytes [`probe_gguf`] reads.
@@ -73,6 +73,10 @@ const TYPE_FLOAT64: u32 = 12;
 /// Maximum nesting depth accepted for arrays of arrays.
 const MAX_ARRAY_DEPTH: u32 = 16;
 
+/// Largest per-layer metadata array kept. Real stacks have well under 512
+/// layers; anything above this is not a layer list we can trust.
+const MAX_LAYER_ARRAY: u64 = 4096;
+
 /// Facts read from one GGUF header.
 ///
 /// All numeric fields use `0` as the "writer did not store it" sentinel; the
@@ -94,6 +98,8 @@ pub struct GgufFacts {
     /// `general.parameter_count`; 0 when absent (the file is *not* stat'ed
     /// here, so a file without this key cannot supply a parameter count).
     pub param_estimate: u64,
+    /// Hybrid layer mix derived from the header; `None` means dense/unknown.
+    pub kv_layers: Option<KvLayerMix>,
 }
 
 /// A probed file plus the catalog cross-check and the KV shape it implies.
@@ -200,6 +206,7 @@ impl ParsedHeader {
             n_layer: facts.block_count,
             n_kv_heads: facts.n_kv_heads,
             head_dim,
+            kv_layers: facts.kv_layers,
         })
     }
 
@@ -282,6 +289,9 @@ fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, Esti
 
     let mut architecture: Option<String> = None;
     let mut integers: Vec<(String, u64)> = Vec::new();
+    // Per-layer `attention.head_count_kv` arrays (LFM2 writes one entry per
+    // layer, with 0 for convolution blocks).
+    let mut kv_head_arrays: Vec<(String, Vec<u64>)> = Vec::new();
     let mut truncated = false;
 
     for _ in 0..kv_count {
@@ -301,6 +311,22 @@ fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, Esti
             }
             Err(err) => return Err(header_error(err)),
         };
+
+        // Keep the per-layer KV-head array that hybrid writers (LFM2) emit;
+        // `read_value` would otherwise skip it as an opaque array.
+        if value_type == TYPE_ARRAY && key.ends_with(".attention.head_count_kv") {
+            match reader.read_integer_array() {
+                Ok(Some(values)) => kv_head_arrays.push((key.to_string(), values)),
+                Ok(None) => {}
+                Err(HeaderError::Truncated) => {
+                    truncated = true;
+                    break;
+                }
+                Err(err) => return Err(header_error(err)),
+            }
+            continue;
+        }
+
         let value = match reader.read_value(value_type) {
             Ok(value) => value,
             Err(HeaderError::Truncated) => {
@@ -367,6 +393,48 @@ fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, Esti
     let head_count_kv = narrow("attention.head_count_kv", lookup("attention.head_count_kv"))?;
     let key_length = narrow("attention.key_length", lookup("attention.key_length"))?;
 
+    // The per-layer array wins over the scalar: LFM2 sets 0 for convolution
+    // layers and the same KV-head count for attention layers.
+    let per_layer_kv = kv_head_arrays.iter().rev().find_map(|(candidate, values)| {
+        (candidate == &format!("{architecture}.attention.head_count_kv")).then_some(values)
+    });
+    let mut n_kv_heads = head_count_kv.or(head_count).unwrap_or(0);
+    let mut kv_layers = None;
+    if let Some(values) = per_layer_kv {
+        let full = values.iter().filter(|&&heads| heads > 0).count();
+        if let (Ok(full), Ok(total)) = (u32::try_from(full), u32::try_from(values.len())) {
+            if full > 0 {
+                let max_heads = values.iter().copied().max().unwrap_or(0);
+                n_kv_heads = u32::try_from(max_heads).unwrap_or(u32::MAX);
+                kv_layers = Some(KvLayerMix {
+                    full,
+                    sliding: 0,
+                    conv: total - full,
+                });
+            }
+        }
+    }
+
+    // Gemma-2/3-style headers carry only `sliding_window` plus a pattern
+    // length: one full-attention layer every `pattern` layers. This is an
+    // approximation of the writer's exact schedule, and only applies when no
+    // per-layer array was written.
+    if kv_layers.is_none() && block_count > 0 {
+        let has_window = lookup("attention.sliding_window").is_some_and(|window| window > 0);
+        let pattern = lookup("attention.sliding_window_pattern").filter(|&pattern| pattern > 1);
+        if let (true, Some(pattern)) = (has_window, pattern) {
+            let pattern = u32::try_from(pattern).unwrap_or(u32::MAX);
+            let full = block_count / pattern;
+            if full > 0 {
+                kv_layers = Some(KvLayerMix {
+                    full,
+                    sliding: block_count - full,
+                    conv: 0,
+                });
+            }
+        }
+    }
+
     Ok(ParsedHeader {
         facts: GgufFacts {
             architecture,
@@ -374,9 +442,10 @@ fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, Esti
             embedding_length,
             // MQA/GQA fallback: with no KV-specific key every head is a KV
             // head.
-            n_kv_heads: head_count_kv.or(head_count).unwrap_or(0),
+            n_kv_heads,
             context_length,
             param_estimate,
+            kv_layers,
         },
         head_count: head_count.unwrap_or(0),
         key_length,
@@ -446,6 +515,8 @@ fn is_integer_fact(key: &str) -> bool {
         || key.ends_with(".attention.head_count")
         || key.ends_with(".attention.head_count_kv")
         || key.ends_with(".attention.key_length")
+        || key.ends_with(".attention.sliding_window")
+        || key.ends_with(".attention.sliding_window_pattern")
 }
 
 /// Infer the catalog entry named in a GGUF file stem.
@@ -599,6 +670,34 @@ impl<'a> ByteReader<'a> {
         })
     }
 
+    /// Read an integer array as `u64`s, consuming the whole array.
+    ///
+    /// Returns `None` for a non-integer or oversized array; the reader is still
+    /// left at the end of it, so the header walk can continue safely.
+    fn read_integer_array(&mut self) -> Result<Option<Vec<u64>>, HeaderError> {
+        let element_type = self.u32()?;
+        let count = self.u64()?;
+        if !is_integer_type(element_type) || count > MAX_LAYER_ARRAY {
+            self.skip_array_elements(element_type, count, 0)?;
+            return Ok(None);
+        }
+        let mut values = Vec::new();
+        for _ in 0..count {
+            match self.read_value(element_type)? {
+                MetaValue::Unsigned(value) => values.push(value),
+                MetaValue::Signed(value) => values.push(value.max(0) as u64),
+                // read_value only returns these for non-integer types, which
+                // the check above already excluded.
+                MetaValue::String(_) | MetaValue::Other => {
+                    return Err(HeaderError::Invalid(
+                        "expected an integer metadata array".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(Some(values))
+    }
+
     /// Walk an array without materialising it.
     fn skip_array(&mut self, depth: u32) -> Result<(), HeaderError> {
         if depth > MAX_ARRAY_DEPTH {
@@ -608,6 +707,16 @@ impl<'a> ByteReader<'a> {
         }
         let element_type = self.u32()?;
         let count = self.u64()?;
+        self.skip_array_elements(element_type, count, depth)
+    }
+
+    /// Skip `count` already-typed array elements.
+    fn skip_array_elements(
+        &mut self,
+        element_type: u32,
+        count: u64,
+        depth: u32,
+    ) -> Result<(), HeaderError> {
         match element_type {
             TYPE_STRING => {
                 for _ in 0..count {
@@ -635,6 +744,21 @@ impl<'a> ByteReader<'a> {
         }
         Ok(())
     }
+}
+
+/// True for the GGUF scalar integer types.
+fn is_integer_type(value_type: u32) -> bool {
+    matches!(
+        value_type,
+        TYPE_UINT8
+            | TYPE_INT8
+            | TYPE_UINT16
+            | TYPE_INT16
+            | TYPE_UINT32
+            | TYPE_INT32
+            | TYPE_UINT64
+            | TYPE_INT64
+    )
 }
 
 /// Fixed byte width of a scalar metadata type.
@@ -897,6 +1021,7 @@ mod tests {
                 n_kv_heads: 3,
                 // 576 / 9 = 64.
                 head_dim: 64,
+                kv_layers: None,
             })
         );
         assert_eq!(probe.catalog.map(|entry| entry.name), Some("smollm2-135m"));
@@ -939,6 +1064,63 @@ mod tests {
         let path = write_temp("keylen", "keylen.gguf", file.bytes());
         let probe = probe_gguf_file(&path).expect("probe");
         assert_eq!(probe.arch.map(|arch| arch.head_dim), Some(128));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn per_layer_kv_head_array_marks_convolution_layers() {
+        // LFM2 writes one head count per layer, with 0 for convolution blocks.
+        let mut file = FakeGguf::new(3, 8);
+        file.string("general.architecture", "lfm2");
+        file.u32("lfm2.block_count", 8);
+        file.u32("lfm2.embedding_length", 1024);
+        file.u32("lfm2.attention.head_count", 16);
+        file.u32_array("lfm2.attention.head_count_kv", &[0, 8, 0, 8, 0, 8, 0, 8]);
+        file.u64("general.parameter_count", 1_000_000);
+        let path = write_temp("hybridarray", "hybrid.gguf", file.bytes());
+
+        let facts = probe_gguf(&path).expect("hybrid header");
+        assert_eq!(facts.n_kv_heads, 8);
+        assert_eq!(
+            facts.kv_layers,
+            Some(KvLayerMix {
+                full: 4,
+                sliding: 0,
+                conv: 4,
+            })
+        );
+        let probe = probe_gguf_file(&path).expect("probe");
+        let arch = probe.arch.expect("attention layers yield an arch");
+        assert_eq!(arch.n_layer, 8);
+        // 4 full layers of 8: half the dense KV traffic.
+        assert_eq!(
+            crate::model::kv_bytes_per_token(&arch),
+            2.0 * 4.0 * 8.0 * 64.0 * 2.0
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn sliding_window_pattern_scales_layers_when_no_array_is_written() {
+        let mut file = FakeGguf::new(3, 8);
+        file.string("general.architecture", "gemma2");
+        file.u32("gemma2.block_count", 8);
+        file.u32("gemma2.embedding_length", 1024);
+        file.u32("gemma2.attention.head_count", 16);
+        file.u32("gemma2.attention.head_count_kv", 8);
+        file.u32("gemma2.attention.sliding_window", 4_096);
+        file.u32("gemma2.attention.sliding_window_pattern", 2);
+        let path = write_temp("sliding", "sliding.gguf", file.bytes());
+
+        let facts = probe_gguf(&path).expect("sliding header");
+        assert_eq!(
+            facts.kv_layers,
+            Some(KvLayerMix {
+                full: 4,
+                sliding: 4,
+                conv: 0,
+            })
+        );
         cleanup(&path);
     }
 

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::catalog::{ModelEntry, MODEL_CATALOG};
-use super::Arch;
+use super::{Arch, KvLayerMix};
 use crate::EstimateError;
 
 /// Timeout for the whole ~2 KiB config request.
@@ -61,6 +61,13 @@ pub struct FetchedConfig {
     pub head_dim: u32,
     /// `max_position_embeddings`, or 0 when the config omits it.
     pub ctx_default: u32,
+    /// Hybrid layer mix from `layer_types` / `full_attn_idxs`.
+    ///
+    /// `None` means the config did not describe a hybrid stack, so the dense
+    /// "every layer keeps a full KV cache" assumption applies. `#[serde(default)]`
+    /// keeps older cache entries readable.
+    #[serde(default)]
+    pub kv_layers: Option<KvLayerMix>,
 }
 
 impl FetchedConfig {
@@ -74,6 +81,7 @@ impl FetchedConfig {
             n_layer: self.n_layer,
             n_kv_heads: self.n_kv_heads,
             head_dim: self.head_dim,
+            kv_layers: self.kv_layers,
         }
     }
 }
@@ -232,13 +240,65 @@ pub fn parse_config_json(text: &str) -> Result<FetchedConfig, EstimateError> {
         EstimateError::InvalidConfig("derived parameter count does not fit in u64".to_string())
     })?;
 
+    let kv_layers = kv_layers_from_config(&raw);
+
     Ok(FetchedConfig {
         params,
         n_layer: raw.num_hidden_layers,
         n_kv_heads,
         head_dim,
         ctx_default: raw.max_position_embeddings.unwrap_or(0),
+        kv_layers,
     })
+}
+
+/// Recover the hybrid layer mix from the two shapes Hugging Face uses.
+///
+/// - `layer_types` (transformers-style): one label per layer. `full_attention`
+///   and `sliding_attention` are counted directly; anything else (`conv`,
+///   `linear_attention`, …) keeps no growing KV cache.
+/// - `full_attn_idxs` (LFM2): indices of full-attention layers; every other
+///   layer is a convolution block.
+///
+/// A list whose length contradicts `num_hidden_layers` is ignored rather than
+/// mis-scaling the cache. `None` keeps the dense assumption.
+fn kv_layers_from_config(raw: &RawConfig) -> Option<KvLayerMix> {
+    if let Some(types) = raw.layer_types.as_deref() {
+        let total = u32::try_from(types.len()).ok()?;
+        if total == 0 || total != raw.num_hidden_layers {
+            return None;
+        }
+        let mut mix = KvLayerMix {
+            full: 0,
+            sliding: 0,
+            conv: 0,
+        };
+        for kind in types {
+            let kind = kind.to_ascii_lowercase();
+            if kind.contains("full") {
+                mix.full += 1;
+            } else if kind.contains("sliding") {
+                mix.sliding += 1;
+            } else {
+                mix.conv += 1;
+            }
+        }
+        return (!mix.is_dense()).then_some(mix);
+    }
+
+    if let Some(indices) = raw.full_attn_idxs.as_deref() {
+        let full = u32::try_from(indices.len()).ok()?;
+        if full == 0 || full > raw.num_hidden_layers {
+            return None;
+        }
+        return Some(KvLayerMix {
+            full,
+            sliding: 0,
+            conv: raw.num_hidden_layers - full,
+        });
+    }
+
+    None
 }
 
 /// Read the cache, returning `None` for a missing, unreadable or corrupt file.
@@ -473,6 +533,12 @@ struct RawConfig {
     max_position_embeddings: Option<u32>,
     #[serde(default)]
     tie_word_embeddings: Option<bool>,
+    /// Transformers hybrid stacks: one attention label per layer.
+    #[serde(default)]
+    layer_types: Option<Vec<String>>,
+    /// LFM2 hybrid stacks: indices of the full-attention layers.
+    #[serde(default)]
+    full_attn_idxs: Option<Vec<u32>>,
 }
 
 #[cfg(test)]
@@ -508,10 +574,13 @@ mod tests {
         "vocab_size": 151936
     }"#;
 
-    /// LFM2 publishes the feed-forward width as `block_ff_dim` instead of the
-    /// Llama-style `intermediate_size`.
-    const LFM2_FF_DIM: &str = r#"{
+    /// Trimmed from LiquidAI/LFM2-1.2B: the feed-forward width is published as
+    /// `block_ff_dim` (there is no `intermediate_size`), and `full_attn_idxs`
+    /// names the 6 full-attention layers of 16.
+    const LFM2_12B: &str = r#"{
+        "architectures": ["Lfm2ForCausalLM"],
         "block_ff_dim": 12288,
+        "full_attn_idxs": [2, 5, 8, 10, 12, 14],
         "hidden_size": 2048,
         "max_position_embeddings": 128000,
         "model_type": "lfm2",
@@ -522,11 +591,80 @@ mod tests {
     }"#;
 
     #[test]
-    fn accepts_the_lfm2_block_ff_dim_alias() {
-        let config = parse_config_json(LFM2_FF_DIM).expect("LFM2 config without intermediate_size");
+    fn parses_lfm2_block_ff_dim_and_full_attn_idxs() {
+        let config = parse_config_json(LFM2_12B).expect("LFM2 config must parse");
         assert_eq!(config.n_layer, 16);
         assert_eq!(config.n_kv_heads, 8);
-        assert!(config.params > 0);
+        assert_eq!(config.head_dim, 64);
+        assert_eq!(config.ctx_default, 128_000);
+        // 6 full-attention layers; the other 10 are convolution blocks.
+        assert_eq!(
+            config.kv_layers,
+            Some(KvLayerMix {
+                full: 6,
+                sliding: 0,
+                conv: 10,
+            })
+        );
+        let hybrid = crate::model::kv_bytes_per_token(&config.arch());
+        let dense = 2.0 * 16.0 * 8.0 * 64.0 * 2.0;
+        assert!(hybrid < dense * 0.45, "hybrid {hybrid} vs dense {dense}");
+    }
+
+    #[test]
+    fn layer_types_yield_the_lfm3_6_5_13_split() {
+        let mut kinds = vec!["full_attention"; 6];
+        kinds.extend(["sliding_attention"; 5]);
+        kinds.extend(["conv"; 13]);
+        let text = format!(
+            r#"{{
+                "hidden_size": 2048,
+                "intermediate_size": 8192,
+                "layer_types": {},
+                "max_position_embeddings": 131072,
+                "num_attention_heads": 16,
+                "num_hidden_layers": 24,
+                "num_key_value_heads": 4,
+                "vocab_size": 65536
+            }}"#,
+            serde_json::to_string(&kinds).expect("serialize layer types")
+        );
+        let config = parse_config_json(&text).expect("LFM3-style config");
+        assert_eq!(
+            config.kv_layers,
+            Some(KvLayerMix {
+                full: 6,
+                sliding: 5,
+                conv: 13,
+            })
+        );
+
+        let hybrid = crate::model::kv_bytes_per_token(&config.arch());
+        let dense = 2.0 * 24.0 * 4.0 * 128.0 * 2.0;
+        // 6 + 5 × 0.25 = 7.25 effective layers out of 24.
+        assert!((hybrid - dense * 7.25 / 24.0).abs() < 1e-9);
+        assert!(hybrid < dense * 0.35, "hybrid {hybrid} vs dense {dense}");
+    }
+
+    #[test]
+    fn dense_configs_and_old_cache_entries_keep_the_uniform_kv_assumption() {
+        let config = parse_config_json(SMOLLM2_135M).expect("dense config");
+        assert_eq!(config.kv_layers, None);
+
+        // Cache entries written before `kv_layers` existed must still load.
+        let old = r#"{
+            "name": "HuggingFaceTB/SmolLM2-135M",
+            "fetched_at_unix": 1,
+            "entry": {
+                "params": 134515008,
+                "n_layer": 30,
+                "n_kv_heads": 3,
+                "head_dim": 64,
+                "ctx_default": 8192
+            }
+        }"#;
+        let cached: CachedConfig = serde_json::from_str(old).expect("old cache entry");
+        assert_eq!(cached.entry.kv_layers, None);
     }
 
     #[test]

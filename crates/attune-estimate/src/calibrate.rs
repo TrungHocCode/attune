@@ -399,6 +399,7 @@ mod tests {
             n_layer: 30,
             n_kv_heads: 5,
             head_dim: 64,
+            kv_layers: None,
         };
         let bpp = Quant::Q4_K_M.bytes_per_param();
         let kv_aware =

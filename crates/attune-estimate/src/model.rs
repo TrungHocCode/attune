@@ -144,6 +144,48 @@ impl std::str::FromStr for Quant {
     }
 }
 
+/// Per-layer KV-cache layout for hybrid stacks.
+///
+/// A dense transformer keeps a full KV cache on every layer. Hybrid models mix
+/// full attention, sliding-window attention and convolution/SSM blocks, so the
+/// uniform [`Arch::n_layer`] factor overestimates both decode traffic and the
+/// cache a RAM/VRAM fit must reserve. `None` on [`Arch::kv_layers`] means
+/// "unknown: assume every layer is full", which leaves dense models unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KvLayerMix {
+    /// Layers that keep the whole context (full attention).
+    pub full: u32,
+    /// Layers with a sliding-window cache.
+    pub sliding: u32,
+    /// Layers with no KV cache at all (convolution, SSM, recurrent).
+    pub conv: u32,
+}
+
+/// Share of a full KV cache kept by one sliding-window layer.
+///
+/// Approximation (documented in [`KvLayerMix::effective_layers`]): a sliding
+/// layer retains a fixed-size window, so its cache stops growing once the
+/// window fills. 0.25 approximates a 4K window over the model's usual 16K
+/// working context and errs high, which is the safe direction for a fit check.
+pub const SLIDING_KV_LAYER_FRACTION: f64 = 0.25;
+
+impl KvLayerMix {
+    /// Effective number of full-KV layers.
+    ///
+    /// Sliding layers are counted at [`SLIDING_KV_LAYER_FRACTION`] because the
+    /// estimator has no context length here: a 4K window inside a 16K default
+    /// context keeps a quarter of the bytes. Convolution/SSM layers keep
+    /// nothing. This is a labelled approximation, not a measured ratio.
+    pub fn effective_layers(self) -> f64 {
+        f64::from(self.full) + f64::from(self.sliding) * SLIDING_KV_LAYER_FRACTION
+    }
+
+    /// True when every layer is full attention, so no scaling is needed.
+    pub fn is_dense(self) -> bool {
+        self.sliding == 0 && self.conv == 0
+    }
+}
+
 /// KV-cache shape of a known transformer architecture.
 ///
 /// Only the fields that size the KV cache are carried: per layer the cache
@@ -160,6 +202,8 @@ pub struct Arch {
     pub n_kv_heads: u32,
     /// Per-head dimension of K/V.
     pub head_dim: u32,
+    /// Hybrid layer mix; `None` keeps the dense "every layer full" assumption.
+    pub kv_layers: Option<KvLayerMix>,
 }
 
 /// Documented architecture presets.
@@ -176,6 +220,7 @@ pub const ARCH_PRESETS: &[Arch] = &[
         n_layer: 32,
         n_kv_heads: 8,
         head_dim: 128,
+        kv_layers: None,
     },
     Arch {
         name: "llama-3.1-70b",
@@ -183,6 +228,7 @@ pub const ARCH_PRESETS: &[Arch] = &[
         n_layer: 80,
         n_kv_heads: 8,
         head_dim: 128,
+        kv_layers: None,
     },
     Arch {
         name: "qwen2.5-7b",
@@ -190,6 +236,7 @@ pub const ARCH_PRESETS: &[Arch] = &[
         n_layer: 28,
         n_kv_heads: 4,
         head_dim: 128,
+        kv_layers: None,
     },
 ];
 
@@ -214,13 +261,20 @@ pub fn parse_arch(input: &str) -> Result<&'static Arch, EstimateError> {
 /// Bytes of KV cache read per generated token for `arch`, assuming f16 K/V.
 ///
 /// ```text
-/// 2 (K + V) × n_layer × n_kv_heads × head_dim × 2 bytes (f16)
+/// 2 (K + V) × effective_layers × n_kv_heads × head_dim × 2 bytes (f16)
 /// ```
+///
+/// `effective_layers` is [`Arch::n_layer`] for a dense model and
+/// [`KvLayerMix::effective_layers`] for a hybrid one (full layers plus a
+/// fraction of the sliding layers; convolution layers count zero).
 ///
 /// This is the per-token KV *read* that decode adds on top of the weights;
 /// multiply by the context length with [`kv_total_bytes`].
 pub fn kv_bytes_per_token(arch: &Arch) -> f64 {
-    2.0 * arch.n_layer as f64 * arch.n_kv_heads as f64 * arch.head_dim as f64 * 2.0
+    let layers = arch
+        .kv_layers
+        .map_or(f64::from(arch.n_layer), KvLayerMix::effective_layers);
+    2.0 * layers * f64::from(arch.n_kv_heads) * f64::from(arch.head_dim) * 2.0
 }
 
 /// Total KV-cache bytes for a context of `ctx` tokens: per-token × ctx.
@@ -504,6 +558,34 @@ mod tests {
         // 2 × 28 × 4 × 128 × 2 = 57_344 B/token.
         assert_eq!(kv_bytes_per_token(qwen), 57_344.0);
         assert_eq!(kv_total_bytes(qwen, 0), 0.0);
+    }
+
+    #[test]
+    fn hybrid_kv_counts_only_attention_layers() {
+        // LFM3-style split: 6 full + 5 sliding + 13 convolution = 24 layers.
+        let arch = Arch {
+            name: "lfm3-hybrid",
+            n_layer: 24,
+            n_kv_heads: 8,
+            head_dim: 128,
+            kv_layers: Some(KvLayerMix {
+                full: 6,
+                sliding: 5,
+                conv: 13,
+            }),
+        };
+        let hybrid = kv_bytes_per_token(&arch);
+        // 2 × (6 + 5 × 0.25) × 8 × 128 × 2.
+        assert!((hybrid - 2.0 * 7.25 * 8.0 * 128.0 * 2.0).abs() < 1e-9);
+
+        let dense = Arch {
+            kv_layers: None,
+            ..arch
+        };
+        let dense_bytes = kv_bytes_per_token(&dense);
+        assert_eq!(dense_bytes, 2.0 * 24.0 * 8.0 * 128.0 * 2.0);
+        assert!(hybrid < dense_bytes * 0.35, "{hybrid} vs {dense_bytes}");
+        assert_eq!(kv_total_bytes(&arch, 4096), hybrid * 4096.0);
     }
 
     #[test]
