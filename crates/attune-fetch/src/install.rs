@@ -135,8 +135,49 @@ pub fn install_archives(archives: &[PathBuf], dest: &Path) -> Result<(), FetchEr
             return Err(err);
         }
     }
-    let _ = std::fs::remove_dir_all(dest);
-    std::fs::rename(&tmp, dest).map_err(|err| FetchError::io(dest, err))
+    replace_dir_with(&tmp, dest, &|from, to| std::fs::rename(from, to))
+}
+
+/// Swap `tmp` into `dest` without a window where `dest` is missing.
+///
+/// `std::fs::rename` cannot atomically replace a non-empty directory on
+/// Windows or Linux, so the current install is moved to `<dest>.bak` first.
+/// If the second rename fails the backup is moved back, leaving the working
+/// install exactly as it was; the `.tmp` tree is kept for a retry.
+fn replace_dir_with(
+    tmp: &Path,
+    dest: &Path,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), FetchError> {
+    if !dest.exists() {
+        return rename(tmp, dest).map_err(|err| FetchError::io(dest, err));
+    }
+
+    let backup = PathBuf::from(format!("{}.bak", dest.display()));
+    let _ = std::fs::remove_dir_all(&backup);
+    rename(dest, &backup).map_err(|err| FetchError::io(dest, err))?;
+
+    match rename(tmp, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(&backup);
+            Ok(())
+        }
+        Err(err) => {
+            if let Err(restore) = rename(&backup, dest) {
+                return Err(FetchError::io(
+                    dest,
+                    std::io::Error::new(
+                        err.kind(),
+                        format!(
+                            "{err}; could not restore the previous install from {}: {restore}",
+                            backup.display()
+                        ),
+                    ),
+                ));
+            }
+            Err(FetchError::io(dest, err))
+        }
+    }
 }
 
 /// Unpack one `archive` (`.zip` or `.tar.gz`) into `dest` atomically.
@@ -429,6 +470,33 @@ mod tests {
         );
         assert!(dest.join("cudart64_12.dll").exists());
         assert!(!dir.join("llama.cpp").join("b1-cuda12.tmp").exists());
+    }
+
+    #[test]
+    fn failed_swap_restores_the_previous_install() {
+        let dir = temp("swap-fail");
+        let dest = install_dir(&dir, "b1");
+        std::fs::create_dir_all(&dest).expect("mkdir");
+        std::fs::write(dest.join("llama-server"), b"old").expect("write");
+        let tmp = PathBuf::from(format!("{}.tmp", dest.display()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        std::fs::write(tmp.join("llama-server"), b"new").expect("write");
+
+        let err = replace_dir_with(&tmp, &dest, &|from, to| {
+            if from == tmp.as_path() && to == dest.as_path() {
+                return Err(std::io::Error::other("simulated rename failure"));
+            }
+            std::fs::rename(from, to)
+        })
+        .expect_err("the swap must fail");
+
+        assert!(matches!(err, FetchError::Io { .. }), "{err}");
+        assert_eq!(
+            std::fs::read(dest.join("llama-server")).expect("read old install"),
+            b"old"
+        );
+        assert!(!dir.join("llama.cpp").join("b1.bak").exists());
+        assert!(tmp.join("llama-server").exists());
     }
 
     #[test]

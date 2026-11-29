@@ -65,19 +65,19 @@ pub fn run(
         requested_model.as_deref(),
         retune,
     ) {
-        tune::run(
-            Some(model),
-            None,
-            None,
+        tune::run(tune::TuneOptions {
+            model: Some(model),
+            params: None,
+            arch: None,
             quant,
-            "balanced",
-            None,
-            None,
+            objective: "balanced",
+            bandwidth_gbps: None,
+            gflops: None,
             device,
-            64,
-            Some(&path),
-            Some(&name),
-            tune::VerifyArgs {
+            max_configs: 64,
+            save: Some(&path),
+            name: Some(&name),
+            verify: tune::VerifyArgs {
                 enabled: false,
                 top_k: 2,
                 llama_cli: None,
@@ -85,18 +85,18 @@ pub fn run(
                 gen_tokens: None,
                 ctx: None,
             },
-            None,
-            None,
-            false,
-            tune::RecommendArgs {
+            bench_json: None,
+            bench_quant: None,
+            calibrate: false,
+            recommend: tune::RecommendArgs {
                 max_ram: None,
                 all: false,
                 refresh_catalog: false,
             },
-            false,
-            false,
-            true,
-        )?;
+            json: false,
+            verbose: false,
+            quiet: true,
+        })?;
     } else {
         println!("Using saved profile {name} ({})", path.display());
     }

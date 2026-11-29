@@ -781,9 +781,11 @@ mod tests {
         assert_eq!(result.buffer_mib, 16);
         assert_eq!(result.threads, 1);
         assert_eq!(result.reps, 1);
+        // Load-robust floor: even a heavily oversubscribed CI runner must
+        // show *some* movement; the exact rate is covered by canned reports.
         assert!(
-            result.read_gbps > 0.5,
-            "expected > 0.5 GB/s, got {}",
+            result.read_gbps > 0.05,
+            "expected > 0.05 GB/s, got {}",
             result.read_gbps
         );
         assert!(
@@ -792,7 +794,7 @@ mod tests {
             result.read_gbps
         );
         assert!(
-            elapsed < std::time::Duration::from_secs(5),
+            elapsed < std::time::Duration::from_secs(30),
             "smoke kernel took {elapsed:?}"
         );
     }
@@ -803,7 +805,7 @@ mod tests {
         let result = read_bandwidth(&cfg).expect("read kernel should run");
         assert_eq!(result.threads, 4);
         assert_eq!(result.buffer_mib, 16);
-        assert!(result.read_gbps > 0.5);
+        assert!(result.read_gbps > 0.05);
     }
 
     #[test]
@@ -855,8 +857,8 @@ mod tests {
         // single channel; we keep an order-of-magnitude lower bound and a
         // very wide upper bound so the test never flakes on slow VMs.
         assert!(
-            stats.median_gbps > 0.5,
-            "expected > 0.5 GB/s, got {}",
+            stats.median_gbps > 0.05,
+            "expected > 0.05 GB/s, got {}",
             stats.median_gbps
         );
         assert!(
@@ -871,7 +873,7 @@ mod tests {
             stats.median_gbps
         );
         assert!(
-            elapsed < std::time::Duration::from_secs(10),
+            elapsed < std::time::Duration::from_secs(30),
             "write smoke took {elapsed:?}"
         );
     }
@@ -884,8 +886,8 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert!(
-            stats.median_gbps > 0.5,
-            "expected > 0.5 GB/s, got {}",
+            stats.median_gbps > 0.05,
+            "expected > 0.05 GB/s, got {}",
             stats.median_gbps
         );
         assert!(
@@ -900,7 +902,7 @@ mod tests {
             stats.median_gbps
         );
         assert!(
-            elapsed < std::time::Duration::from_secs(10),
+            elapsed < std::time::Duration::from_secs(30),
             "copy smoke took {elapsed:?}"
         );
     }

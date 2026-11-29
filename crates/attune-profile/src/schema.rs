@@ -56,8 +56,11 @@ pub struct Profile {
     pub load_config: LoadConfig,
     /// Flags that can be changed without a model reload.
     pub compute_config: ComputeConfig,
-    /// Default sampling parameters for requests.
-    pub sampling_defaults: SamplingDefaults,
+    /// Default sampling parameters for requests. Omitted from JSON when the
+    /// profile has never chosen them, so the launcher emits no sampling flags
+    /// (llama.cpp's own defaults apply).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_defaults: Option<SamplingDefaults>,
     /// Predicted performance this profile was ranked on.
     pub expected_performance: ExpectedPerformance,
     /// Real numbers the proxy measured while serving this profile (#12). Added
@@ -84,7 +87,7 @@ impl Default for Profile {
             model: ModelConfig::default(),
             load_config: LoadConfig::default(),
             compute_config: ComputeConfig::default(),
-            sampling_defaults: SamplingDefaults::default(),
+            sampling_defaults: None,
             expected_performance: ExpectedPerformance::default(),
             measured_performance: None,
             fallbacks: Fallbacks::default(),
@@ -498,10 +501,14 @@ mod tests {
         assert_eq!(profile.load_config.n_ubatch, 128);
         assert!(profile.load_config.mmap);
         assert!(profile.load_config.flash_attn);
-        assert_eq!(profile.sampling_defaults.temperature, 0.8);
-        assert_eq!(profile.sampling_defaults.top_p, 0.95);
-        assert_eq!(profile.sampling_defaults.top_k, 40);
-        assert_eq!(profile.sampling_defaults.repeat_penalty, 1.1);
+        // Sampling is opt-in: a profile without a sampling block must not
+        // force flags on the launcher.
+        assert!(profile.sampling_defaults.is_none());
+        let sampling = SamplingDefaults::default();
+        assert_eq!(sampling.temperature, 0.8);
+        assert_eq!(sampling.top_p, 0.95);
+        assert_eq!(sampling.top_k, 40);
+        assert_eq!(sampling.repeat_penalty, 1.1);
         assert!(profile.draft_model.is_none());
     }
 
@@ -532,8 +539,8 @@ mod tests {
         assert_eq!(back.compute_config, profile.compute_config);
         assert_eq!(back.fallbacks, profile.fallbacks);
         assert!(back.draft_model.is_none());
+        assert_eq!(back.sampling_defaults, profile.sampling_defaults);
         // Float JSON roundtrips are compared with tolerance (AGENTS §6).
-        assert!((back.sampling_defaults.temperature - 0.8).abs() < 1e-12);
         assert!(
             (back.expected_performance.tok_s - profile.expected_performance.tok_s).abs() < 1e-9
         );
@@ -655,7 +662,7 @@ mod tests {
         assert_eq!(profile.name, "partial");
         assert_eq!(profile.model.quant, "q4_k_m");
         assert_eq!(profile.load_config.n_ctx, 2_048);
-        assert_eq!(profile.sampling_defaults.top_k, 40);
+        assert!(profile.sampling_defaults.is_none());
         assert!(profile.draft_model.is_none());
     }
 }
