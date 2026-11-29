@@ -24,3 +24,6 @@ Thumbs.db
 
 # local plan-execution scratch (superpowers)
 .superpowers/
+
+# local AI-tooling scratch (demo videos, transcripts)
+.claude/

@@ -86,7 +86,7 @@ and `--all` lists every model and quant.
 
 ### CPU or GPU
 
-attune uses your GPU automatically when it has one (NVIDIA or AMD, via llama.cpp's Vulkan build). If the model doesn't fit in VRAM, attune splits it between GPU and CPU.
+attune uses your NVIDIA GPU automatically when it has one (via llama.cpp's Vulkan build). AMD GPUs get the Vulkan build installed too, but tuning and serving stay on the CPU for now because their VRAM can't be detected yet. If the model doesn't fit in VRAM, attune splits it between GPU and CPU.
 
 You can choose with `--device` on `recommend`, `tune`, `run` and `serve`:
 
@@ -115,6 +115,12 @@ To keep models on another drive, set `ATTUNE_HOME` before installing:
 - Linux: `export ATTUNE_HOME=/data/attune`
 
 To use it permanently, set it as a user environment variable. To uninstall, delete the folder and remove its `bin` from your PATH.
+
+### Privacy and model licenses
+
+attune sends no telemetry. The only network use is fetching the model catalog, Hugging Face model configs, the pinned llama.cpp build and the models themselves (plus the installer's release check).
+
+Downloaded models keep their own licenses — Qwen, Mistral, Llama and others each have theirs. MIT covers attune itself; check the model's Hugging Face page (or the catalog `license` field) before redistributing a model.
 
 To build from source instead, see [CONTRIBUTING.md](CONTRIBUTING.md#build-from-source).
 
