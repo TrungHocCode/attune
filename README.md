@@ -9,19 +9,28 @@
 
 ## What it does
 
-Running a Large Language Model (LLM) locally usually means guessing
-[llama.cpp](https://github.com/ggerganov/llama.cpp) flags and hoping for the
-best — performance depends on your exact hardware, and datasheet numbers are
-typically only 60–85% of what you really get.
+Running a Large Language Model (LLM) locally usually means downloading gigabytes
+first and asking questions later: *will it fit? GPU, CPU, or split? Why is it
+slow?* Datasheet numbers are typically only 60–85% of what you really get.
 
-Attune closes that gap in three steps:
+Attune answers that **before you download**, in three steps:
 
 1. **Detect** your hardware: CPU, SIMD, cache, RAM and GPUs (name, VRAM, driver).
 2. **Measure** its real capability: memory bandwidth, FLOPS, then end-to-end
    inference speed with llama.cpp, on the CPU and the GPU.
-3. **Tune**: pick the best inference config for your machine, on the CPU, the
-   GPU, or split across both, and export it as a reusable JSON profile that
-   `attune serve` and `attune run` use.
+3. **Place and serve**: recommend models that fit *your* machine, split them across
+   GPU and CPU when they don't fit in VRAM (**1.6× faster than llama.cpp's own
+   auto-offload** on a 14B), and serve any GGUF behind an OpenAI-compatible API
+   with Prometheus metrics (TTFT/TPOT/tok/s).
+
+Flag tuning (`tune`) is a byproduct: on memory-bound hardware the defaults already
+sit on the roofline, so attune guarantees a profile that never loses to them and
+spends its effort where the wins are — the model choice and the GPU split.
+
+If you already know your flags, `llama-bench` measures them; attune answers the
+earlier question — *which model fits this machine, and where should its layers
+live* — and then serves it with live TTFT/TPOT metrics that a bare benchmark
+doesn't give you.
 
 ## Quick start
 
@@ -29,12 +38,12 @@ Attune closes that gap in three steps:
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/TrungHocCode/attune/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/TrungHocCode/attune/v0.7.1/install.ps1 | iex
 ```
 
 ```bash
 # Linux x86-64
-curl -fsSL https://raw.githubusercontent.com/TrungHocCode/attune/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/TrungHocCode/attune/v0.7.1/install.sh | sh
 ```
 
 The installer downloads the latest release, checks its SHA-256, puts `attune` in

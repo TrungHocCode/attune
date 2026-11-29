@@ -1,7 +1,7 @@
 #!/bin/sh
 # attune installer for Linux x86_64.
 #
-#   curl -fsSL https://raw.githubusercontent.com/TrungHocCode/attune/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/TrungHocCode/attune/v0.7.1/install.sh | sh
 #
 # Environment overrides:
 #   ATTUNE_VERSION=v0.6.0   pin a release instead of using the latest one
