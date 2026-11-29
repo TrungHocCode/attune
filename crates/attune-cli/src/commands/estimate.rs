@@ -27,15 +27,18 @@ use std::path::Path;
 use anyhow::{anyhow, Context, Result};
 use attune_bench::{run_quick, BandwidthReport, BenchReport};
 use attune_estimate::{
-    calibrate_with_bench, classify, decode_ai, kv_filled_tokens, parse_bench_report, parse_quants,
-    predict_decode_tps_from_bytes, ridge_ai, spread_pct_from_stats, weight_bytes_for, Confidence,
-    EstimateError, EstimateInputs, EstimateReport, GgufProbe, HwInputs, MultiEstimateReport, Quant,
-    RamFit,
+    calibrate_with_bench, classify, compute_buffer_bytes, decode_ai, gpu_bandwidth_gbps,
+    kv_filled_tokens, max_gpu_layers, offload_layers, parse_bench_report, parse_quants,
+    predict_decode_tps_from_bytes, predict_prefill_ms, predict_split_decode_tps, ridge_ai,
+    spread_pct_from_stats, weight_bytes_for, ComputeBufferSource, Confidence, EstimateError,
+    EstimateInputs, EstimateReport, GgufProbe, GpuPlanInfo, HwInputs, MultiEstimateReport, Quant,
+    RamFit, SplitInputs, VramFit, GPU_DECODE_EFFICIENCY, GPU_RESIDENT_WEIGHT_FRACTION,
 };
 use attune_hal::cpu::{theoretical_fp32_gflops, BASELINE_CLOCK_GHZ};
 use attune_hal::HardwareInfo;
 
 use super::model::{resolve_model, ModelResolution};
+use super::tune::{TuneDevice, GPU_FIX_HINT, GPU_PREFILL_TFLOPS};
 
 /// Resolved FP32 peak plus the detected max clock it came from.
 struct ComputeResolution {
@@ -255,6 +258,8 @@ struct ReportContext<'a> {
     weight_bytes: Option<u64>,
     /// Context length used for KV sizing (already resolved).
     ctx: u32,
+    /// Model transformer layer count, when the source knew it (GPU plan).
+    n_layers: Option<u32>,
     /// Documented maximum context of the model source, when it had one.
     ctx_max: Option<u32>,
     /// Resolved KV shape name (`gguf`, `hf-config`, a catalog/preset name),
@@ -298,6 +303,7 @@ fn build_report(ctx: &ReportContext<'_>, quant: Quant) -> Result<EstimateReport,
             ctx: Some(ctx.ctx),
             ctx_max: ctx.ctx_max,
             int8_gops: ctx.hw.int8_gops,
+            device: Some("cpu".to_string()),
         })
         .with_prefill_ms(prefill_ms_ttft)
         .with_ridge(ai_star, margin_pct)
@@ -321,6 +327,195 @@ fn build_report(ctx: &ReportContext<'_>, quant: Quant) -> Result<EstimateReport,
             .with_confidence(Confidence::measured(spread, ctx.spread_method)),
         None => report.with_confidence(Confidence::unavailable(ctx.spread_method)),
     })
+}
+
+/// Detected GPU facts an estimate needs: a device to plan for and its
+/// effective VRAM bandwidth.
+#[derive(Debug, Clone, PartialEq)]
+struct GpuFacts {
+    name: String,
+    vram_free_bytes: u64,
+    /// Theoretical table bandwidth × [`GPU_DECODE_EFFICIENCY`].
+    vram_gbps: f64,
+}
+
+/// Resolve the GPU for `--device`, mirroring `tune`'s selection semantics.
+///
+/// `cpu` never detects anything. For `gpu`, a missing adapter or unknown
+/// bandwidth is a hard error carrying [`GPU_FIX_HINT`]; `auto` degrades to the
+/// CPU with a note instead. The note is returned separately so the caller can
+/// keep it in both JSON warnings and the human output.
+fn resolve_gpu_facts(requested: TuneDevice) -> Result<(Option<GpuFacts>, Option<String>)> {
+    if requested == TuneDevice::Cpu {
+        return Ok((None, None));
+    }
+    let devices = attune_hal::gpu::detect().devices;
+    choose_gpu_facts(requested, &devices)
+}
+
+/// Pure device selection for [`resolve_gpu_facts`], testable without a GPU.
+fn choose_gpu_facts(
+    requested: TuneDevice,
+    devices: &[attune_hal::GpuDevice],
+) -> Result<(Option<GpuFacts>, Option<String>)> {
+    debug_assert_ne!(requested, TuneDevice::Cpu);
+    let found = devices.iter().find(|device| {
+        matches!(device.vendor.as_str(), "nvidia" | "amd") && device.vram_free_bytes.is_some()
+    });
+    let Some(device) = found else {
+        return if requested == TuneDevice::Gpu {
+            Err(anyhow!("no GPU detected\n{GPU_FIX_HINT}"))
+        } else {
+            Ok((
+                None,
+                Some("auto: no usable GPU detected, predicting CPU".to_string()),
+            ))
+        };
+    };
+    let vram_free_bytes = device.vram_free_bytes.unwrap_or(0);
+    let Some(theoretical) = gpu_bandwidth_gbps(&device.name) else {
+        return if requested == TuneDevice::Gpu {
+            Err(anyhow!(
+                "GPU {}: bandwidth unknown\n{GPU_FIX_HINT}",
+                device.name
+            ))
+        } else {
+            Ok((
+                None,
+                Some(format!(
+                    "GPU {}: bandwidth unknown, CPU only (run `attune bench --model <file> --device gpu` to calibrate)",
+                    device.name
+                )),
+            ))
+        };
+    };
+    Ok((
+        Some(GpuFacts {
+            name: device.name.clone(),
+            vram_free_bytes,
+            vram_gbps: theoretical * GPU_DECODE_EFFICIENCY,
+        }),
+        None,
+    ))
+}
+
+/// Build a GPU/CPU split prediction for one quant.
+///
+/// Decode uses the split roofline in `attune-estimate`; TTFT uses the same
+/// `2 × params × prompt / FLOPS` prefill math as `tune`, with the direct
+/// `llama-bench` TFLOP/s when a `--bench-json` measured it. The VRAM fit is
+/// attached so the report shows `free − needed` instead of a silent layer
+/// count.
+fn build_gpu_report(
+    ctx: &ReportContext<'_>,
+    quant: Quant,
+    gpu: &GpuFacts,
+    bench: Option<&BenchReport>,
+) -> Result<EstimateReport, EstimateError> {
+    let n_layers = ctx.n_layers.ok_or_else(|| {
+        EstimateError::InvalidModel(
+            "model layer count unknown; pass --arch or a GGUF with block_count for a GPU prediction"
+                .to_string(),
+        )
+    })?;
+    let weight_bytes = weight_bytes_for(ctx.params, quant, ctx.weight_bytes);
+    let kv_total_bytes = ctx.kv_per_token * f64::from(ctx.ctx);
+    let gpu_block = bench.and_then(|bench| bench.gpu.as_ref());
+    let measured_compute = gpu_block.and_then(|gpu| gpu.compute_buffer_bytes);
+    let compute = compute_buffer_bytes(ctx.ctx, measured_compute);
+    let gpu_layers = max_gpu_layers(
+        weight_bytes,
+        n_layers,
+        kv_total_bytes,
+        compute,
+        gpu.vram_free_bytes,
+    );
+    if gpu_layers == 0 {
+        return Err(EstimateError::BadHw(format!(
+            "model does not fit in {:.1} GB of free VRAM even with one layer (weights {:.1} GB, KV {:.1} GB)",
+            gpu.vram_free_bytes as f64 / 1e9,
+            weight_bytes / 1e9,
+            kv_total_bytes / 1e9,
+        )));
+    }
+    let measured_tflops = gpu_block.and_then(|gpu| gpu.measured_prefill_tflops(ctx.params));
+    let prefill_tflops = measured_tflops.unwrap_or(GPU_PREFILL_TFLOPS);
+    let decode_tps = predict_split_decode_tps(&SplitInputs {
+        weight_bytes,
+        n_layers,
+        gpu_layers,
+        kv_bytes: ctx.kv_per_token
+            * f64::from(kv_filled_tokens(ctx.prompt_tokens, ctx.gen_tokens, ctx.ctx)),
+        vram_gbps: gpu.vram_gbps,
+        ram_gbps: ctx.hw.bw_gbps,
+    })?;
+    let prefill_ms_ttft = predict_prefill_ms(ctx.params, ctx.prompt_tokens, prefill_tflops * 1e3)?;
+    let flops_gflops = prefill_tflops * 1e3;
+    let ai_star = ridge_ai(flops_gflops, gpu.vram_gbps)?;
+    let workload_ai = decode_ai(weight_bytes / ctx.params as f64)?;
+    let (bottleneck, margin_pct) = classify(workload_ai, ai_star);
+
+    let mut report = EstimateReport::new(ctx.label, quant, decode_tps)
+        .with_inputs(EstimateInputs {
+            bw_gbps: gpu.vram_gbps,
+            gflops: flops_gflops,
+            clock_ghz: 0.0,
+            arch: ctx.arch.map(str::to_string),
+            ctx: Some(ctx.ctx),
+            ctx_max: ctx.ctx_max,
+            int8_gops: None,
+            device: Some("gpu".to_string()),
+        })
+        .with_prefill_ms(prefill_ms_ttft)
+        .with_ridge(ai_star, margin_pct)
+        .with_bottleneck(bottleneck)
+        .with_gpu_plan(GpuPlanInfo {
+            name: gpu.name.clone(),
+            vram_free_bytes: gpu.vram_free_bytes,
+            vram_gbps: gpu.vram_gbps,
+            gpu_layers,
+            offloadable_layers: offload_layers(n_layers),
+            prefill_tflops,
+            prefill_measured: measured_tflops.is_some(),
+        });
+
+    // Host RAM only keeps the embedding table, the CPU layers and their KV.
+    let frac =
+        f64::from(gpu_layers.min(offload_layers(n_layers))) / f64::from(offload_layers(n_layers));
+    let host_weight_bytes = weight_bytes * (1.0 - GPU_RESIDENT_WEIGHT_FRACTION * frac);
+    let host_kv_bytes = kv_total_bytes * (1.0 - frac);
+    if let Some(avail_bytes) = ctx.ram_avail_bytes {
+        if let Some(ram_fit) = RamFit::new(host_weight_bytes, host_kv_bytes, avail_bytes) {
+            report = report.with_ram_fit(ram_fit);
+        }
+    }
+    let source = if measured_compute.is_some_and(|bytes| bytes.is_finite() && bytes > 0.0) {
+        ComputeBufferSource::Measured
+    } else {
+        ComputeBufferSource::Estimated
+    };
+    if let Some(vram_fit) = VramFit::new(
+        weight_bytes,
+        n_layers,
+        gpu_layers,
+        kv_total_bytes,
+        compute,
+        source,
+        gpu.vram_free_bytes,
+    ) {
+        report = report.with_vram_fit(vram_fit);
+    }
+    if measured_compute.is_none() {
+        report = report.with_warning(
+            "compute buffer estimated (150 MiB + 0.05 MiB/token); run `attune bench --model <file> --device gpu` to measure it",
+        );
+    }
+    if measured_tflops.is_none() {
+        report = report.with_warning(
+            "GPU prefill uses the 15 TFLOP/s estimate; run `attune bench --model <file> --device gpu` to measure pp",
+        );
+    }
+    Ok(report)
 }
 
 /// Sort configs fastest-first; ties keep the order the user typed.
@@ -438,6 +633,68 @@ fn worst_fit(reports: &[EstimateReport]) -> Option<RamFit> {
         })
 }
 
+/// Human label for the device a report was built for, with the GPU plan when
+/// present: `gpu (RTX 4050, 37/37 layers, 15.0 TFLOP/s prefill estimated)`.
+fn format_device(report: &EstimateReport) -> String {
+    let device = report
+        .inputs
+        .as_ref()
+        .and_then(|inputs| inputs.device.as_deref())
+        .unwrap_or("cpu");
+    match report.gpu.as_ref() {
+        Some(gpu) => format!(
+            "{device} ({}, {}/{} layers, {:.1} TFLOP/s prefill {})",
+            gpu.name,
+            gpu.gpu_layers,
+            gpu.offloadable_layers,
+            gpu.prefill_tflops,
+            if gpu.prefill_measured {
+                "measured"
+            } else {
+                "estimated"
+            },
+        ),
+        None => device.to_string(),
+    }
+}
+
+/// Human VRAM line: `free − needed = margin`, plus the compute-buffer source.
+fn format_vram_fit(fit: &VramFit) -> String {
+    format!(
+        "{:.2} GB needed (weights {:.2} + KV {:.2} + compute {:.2} {}), {:.2} GB free ({:+.2} GB margin)",
+        fit.needed_bytes / 1e9,
+        fit.weight_bytes / 1e9,
+        fit.kv_bytes / 1e9,
+        fit.compute_buffer_bytes / 1e9,
+        fit.compute_buffer_source.as_str(),
+        fit.free_bytes / 1e9,
+        fit.margin_bytes / 1e9,
+    )
+}
+
+/// Peak line for a report. A GPU report's `gflops` is the prefill ceiling,
+/// not the CPU FP32 peak, so it is labelled as GPU prefill instead.
+fn format_peak_line(report: &EstimateReport, clock_fallback: bool) -> String {
+    let flops_gflops = report.inputs.as_ref().map_or(0.0, |inputs| inputs.gflops);
+    if let Some(gpu) = report.gpu.as_ref() {
+        return format!(
+            "{flops_gflops:.1} GFLOPS (GPU prefill {}, {}/{} layers)",
+            if gpu.prefill_measured {
+                "measured"
+            } else {
+                "estimated 15 TFLOP/s"
+            },
+            gpu.gpu_layers,
+            gpu.offloadable_layers,
+        );
+    }
+    let clock_ghz = report
+        .inputs
+        .as_ref()
+        .map_or(0.0, |inputs| inputs.clock_ghz);
+    format_peak(flops_gflops, clock_ghz, clock_fallback)
+}
+
 /// Existing single-config human output. Interval lines are only added when a
 /// measured spread produced bounds, so the no-spread output is unchanged.
 /// Warnings print last so a degraded input is impossible to miss.
@@ -453,10 +710,6 @@ fn print_single(
 ) {
     let bw_gbps = report.inputs.as_ref().map_or(0.0, |inputs| inputs.bw_gbps);
     let flops_gflops = report.inputs.as_ref().map_or(0.0, |inputs| inputs.gflops);
-    let clock_ghz = report
-        .inputs
-        .as_ref()
-        .map_or(0.0, |inputs| inputs.clock_ghz);
     let ai_star = report.ridge_ai.unwrap_or(0.0);
     let margin_pct = report.margin_pct.unwrap_or(0.0);
     let workload_ai =
@@ -471,6 +724,7 @@ fn print_single(
     if let Some(note) = ctx_note {
         println!("Ctx:         {note}");
     }
+    println!("Device:      {}", format_device(report));
     println!(
         "Decode:      {:.1} tok/s ({} {})",
         report.decode_tps, report.model, report.quant,
@@ -509,10 +763,7 @@ fn print_single(
         "Bottleneck:  {} (decode AI {:.2} vs ridge {:.2} FLOP/byte, {:.1}% off)",
         report.bottleneck, workload_ai, ai_star, margin_pct,
     );
-    println!(
-        "Peak:        {}",
-        format_peak(flops_gflops, clock_ghz, clock_fallback)
-    );
+    println!("Peak:        {}", format_peak_line(report, clock_fallback));
     if let Some(gops) = report.inputs.as_ref().and_then(|inputs| inputs.int8_gops) {
         println!("Int8 peak:   {gops:.1} GOPS (measured; quantized prefill ceiling)");
     }
@@ -529,6 +780,9 @@ fn print_single(
             fit.avail_bytes / 1e9,
             if fit.fits { "fits" } else { "OOM" },
         );
+    }
+    if let Some(fit) = report.vram_fit.as_ref() {
+        println!("VRAM:        {}", format_vram_fit(fit));
     }
     print_warnings(report);
 }
@@ -562,13 +816,16 @@ fn print_table(
     if let Some(note) = ctx_note {
         println!("Ctx:    {note}");
     }
+    if let Some(first) = reports.first() {
+        println!("Device: {}", format_device(first));
+    }
     println!("Prompt: {prompt_tokens} tok");
     if let Some(inputs) = reports.first().and_then(|report| report.inputs.as_ref()) {
-        println!(
-            "Inputs: {:.1} GB/s, {}",
-            inputs.bw_gbps,
-            format_peak(inputs.gflops, inputs.clock_ghz, clock_fallback)
-        );
+        let peak = reports
+            .first()
+            .map(|report| format_peak_line(report, clock_fallback))
+            .unwrap_or_default();
+        println!("Inputs: {:.1} GB/s, {}", inputs.bw_gbps, peak);
         if let Some(gops) = inputs.int8_gops {
             println!("Int8:   {gops:.1} GOPS (quantized prefill ceiling)");
         }
@@ -610,6 +867,13 @@ fn print_table(
     {
         println!("\nConfidence: {} ({})", confidence.level, confidence.method);
     }
+    // GPU configs carry their own VRAM footprint; print the per-quant margin
+    // once per config so edge cases are visible instead of a bare fit flag.
+    for report in reports {
+        if let Some(fit) = report.vram_fit.as_ref() {
+            println!("VRAM {}: {}", report.quant.as_str(), format_vram_fit(fit));
+        }
+    }
     // Warnings are input-level (identical across configs), so the first
     // report represents all of them.
     if let Some(first) = reports.first() {
@@ -635,6 +899,7 @@ pub fn run(
     bench_quant: Option<&str>,
     calibrate: bool,
     refresh_catalog: bool,
+    device: TuneDevice,
     json: bool,
 ) -> Result<()> {
     let ModelResolution {
@@ -668,8 +933,18 @@ pub fn run(
         .map_err(|e: EstimateError| anyhow!("{e}"))?;
 
     // Resolve the compute peak before the ~1 s bandwidth probe so a missing
-    // theoretical peak fails fast.
-    let compute = resolve_compute(gflops)?;
+    // theoretical peak fails fast. A GPU-only prediction does not use the CPU
+    // peak at all (its split roofline needs RAM bandwidth, measured below),
+    // so an unusable CPU peak must not block it.
+    let compute = if device == TuneDevice::Gpu {
+        ComputeResolution {
+            gflops: 0.0,
+            clock_ghz: 0.0,
+            clock_fallback: false,
+        }
+    } else {
+        resolve_compute(gflops)?
+    };
 
     // A supplied bench report is also the confidence-spread source, so load it
     // before resolving bandwidth.
@@ -680,11 +955,17 @@ pub fn run(
     let bandwidth = resolve_bandwidth(bandwidth_gbps, spread_pct, bench.as_ref())?;
 
     // Measured after the bandwidth probe, never alongside it.
-    let int8_gops = if gflops.is_some() || quants.iter().all(|q| *q == Quant::Fp16) {
+    let int8_gops = if device == TuneDevice::Gpu
+        || gflops.is_some()
+        || quants.iter().all(|q| *q == Quant::Fp16)
+    {
         None
     } else {
         measured_int8_gops(bench.as_ref())
     };
+    // GPU detection only when the user asked for it; `auto` may still fall
+    // back to CPU with a note when no usable adapter exists.
+    let (gpu_facts, gpu_note) = resolve_gpu_facts(device)?;
     let hw = HwInputs {
         bw_gbps: bandwidth.gbps,
         flops_gflops: compute.gflops,
@@ -697,6 +978,7 @@ pub fn run(
         gen_tokens,
         weight_bytes,
         ctx: resolved_ctx,
+        n_layers: arch.as_ref().map(|arch| arch.n_layer),
         ctx_max,
         arch: arch.map(|arch| arch.name),
         kv_per_token,
@@ -709,11 +991,52 @@ pub fn run(
 
     let mut reports = Vec::with_capacity(quants.len());
     for quant in quants {
-        let mut report = build_report(&context, quant)?;
+        let mut report = if device == TuneDevice::Gpu {
+            let gpu = gpu_facts
+                .as_ref()
+                .ok_or_else(|| anyhow!("no GPU detected\n{GPU_FIX_HINT}"))?;
+            build_gpu_report(&context, quant, gpu, bench.as_ref())
+                .map_err(|err| anyhow!("GPU prediction failed: {err}\n{GPU_FIX_HINT}"))?
+        } else {
+            let cpu_report = build_report(&context, quant)?;
+            match (&gpu_facts, device) {
+                (Some(gpu), TuneDevice::Auto) => {
+                    match build_gpu_report(&context, quant, gpu, bench.as_ref()) {
+                        Ok(gpu_report) if gpu_report.decode_tps > cpu_report.decode_tps => {
+                            gpu_report
+                        }
+                        Ok(gpu_report) => {
+                            let cpu_tps = cpu_report.decode_tps;
+                            let mut chosen = cpu_report;
+                            chosen = chosen.with_warning(format!(
+                                "auto: GPU predicted {:.1} tok/s < CPU {:.1} tok/s -> cpu",
+                                gpu_report.decode_tps, cpu_tps
+                            ));
+                            chosen
+                        }
+                        Err(err) => {
+                            let mut chosen = cpu_report;
+                            chosen = chosen
+                                .with_warning(format!("auto: GPU unavailable ({err}) -> cpu"));
+                            chosen
+                        }
+                    }
+                }
+                _ => cpu_report,
+            }
+        };
         for warning in &model_warnings {
             report = report.with_warning(warning);
         }
-        if compute.clock_fallback {
+        if let Some(note) = &gpu_note {
+            report = report.with_warning(note);
+        }
+        let report_is_gpu = report
+            .inputs
+            .as_ref()
+            .and_then(|inputs| inputs.device.as_deref())
+            == Some("gpu");
+        if compute.clock_fallback && !report_is_gpu {
             report = report.with_warning(CLOCK_FALLBACK_WARNING);
         }
         if calibrate {
@@ -907,6 +1230,7 @@ mod tests {
                 cpu_avg_pct: 70.0,
                 power_avg_watts: None,
                 elapsed_ms: 0.0,
+                compute_buffer_bytes: None,
             }),
             gpu: None,
         }
@@ -1112,6 +1436,75 @@ mod tests {
         assert_eq!(calibration.calibrated_prefill_ms_ttft, None);
     }
 
+    fn fake_gpu(name: &str, free: Option<u64>) -> attune_hal::GpuDevice {
+        attune_hal::GpuDevice {
+            vendor: "nvidia".to_string(),
+            name: name.to_string(),
+            vram_total_bytes: free,
+            vram_free_bytes: free,
+            driver: None,
+            source: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn gpu_choice_errors_for_gpu_and_notes_the_cpu_fallback_for_auto() {
+        let devices = [fake_gpu(
+            "NVIDIA GeForce RTX 4050 Laptop GPU",
+            Some(6_000_000_000),
+        )];
+        let (facts, note) = choose_gpu_facts(TuneDevice::Auto, &devices).expect("auto");
+        let facts = facts.expect("a usable GPU");
+        assert_eq!(facts.name, "NVIDIA GeForce RTX 4050 Laptop GPU");
+        assert!((facts.vram_gbps - 192.0 * GPU_DECODE_EFFICIENCY).abs() < 1e-9);
+        assert!(note.is_none());
+
+        let (facts, note) = choose_gpu_facts(TuneDevice::Auto, &[]).expect("auto falls back");
+        assert!(facts.is_none());
+        assert!(note.as_deref().unwrap_or("").contains("no usable GPU"));
+        assert!(choose_gpu_facts(TuneDevice::Gpu, &[]).is_err());
+
+        let unknown = [fake_gpu("Mystery GPU 9000", Some(8_000_000_000))];
+        let (facts, note) = choose_gpu_facts(TuneDevice::Auto, &unknown).expect("auto");
+        assert!(facts.is_none());
+        assert!(note.as_deref().unwrap_or("").contains("bandwidth unknown"));
+        let err = choose_gpu_facts(TuneDevice::Gpu, &unknown).expect_err("gpu must fail");
+        assert!(err.to_string().contains("bandwidth unknown"), "{err}");
+    }
+
+    #[test]
+    fn gpu_prediction_labels_the_device_and_carries_the_vram_margin() {
+        let mut ctx = context(None, "unavailable");
+        ctx.params = 4_022_468_096;
+        ctx.prompt_tokens = 512;
+        ctx.gen_tokens = 128;
+        ctx.ctx = 4096;
+        ctx.n_layers = Some(36);
+        ctx.kv_per_token = 32_768.0;
+        let gpu = GpuFacts {
+            name: "NVIDIA GeForce RTX 4050 Laptop GPU".to_string(),
+            vram_free_bytes: 6_000_000_000,
+            vram_gbps: 192.0 * GPU_DECODE_EFFICIENCY,
+        };
+        let report = build_gpu_report(&ctx, Quant::Q4_K_M, &gpu, None).expect("gpu report");
+        assert!(report.decode_tps > 0.0);
+        assert!(report.prefill_ms_ttft.unwrap_or(0.0) > 0.0);
+        assert_eq!(
+            report
+                .inputs
+                .as_ref()
+                .and_then(|inputs| inputs.device.as_deref()),
+            Some("gpu")
+        );
+        let fit = report.vram_fit.expect("vram fit");
+        assert!((fit.margin_bytes - (fit.budget_bytes - fit.needed_bytes)).abs() < 1e-6);
+        assert!(format_device(&report).starts_with("gpu (NVIDIA GeForce RTX 4050"));
+        let json = serde_json::to_string(&report).expect("json");
+        assert!(json.contains("\"device\":\"gpu\""), "{json}");
+        assert!(json.contains("\"vram_fit\""), "{json}");
+        assert!(json.contains("\"gpu\""), "{json}");
+    }
+
     fn context(spread_pct: Option<f64>, spread_method: &'static str) -> ReportContext<'static> {
         ReportContext {
             label: "135M",
@@ -1120,6 +1513,7 @@ mod tests {
             gen_tokens: 128,
             weight_bytes: None,
             ctx: 2048,
+            n_layers: None,
             ctx_max: None,
             arch: None,
             kv_per_token: 0.0,

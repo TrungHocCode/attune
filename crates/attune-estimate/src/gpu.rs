@@ -17,6 +17,8 @@
 //! counts. Wiring in the detected GPU, the benchmarked CPU bandwidth and the
 //! VRAM footprint is the caller's job (`tune`/`recommend`).
 
+use serde::{Deserialize, Serialize};
+
 use crate::EstimateError;
 
 /// Share of the quoted VRAM bandwidth llama.cpp reaches during decode.
@@ -211,14 +213,165 @@ pub fn host_resident_bytes(
     weight_bytes * (1.0 - GPU_RESIDENT_WEIGHT_FRACTION * frac) + kv_total_bytes * (1.0 - frac)
 }
 
+/// Base of the compute-buffer fallback, in MiB: 150 MiB at `n_ctx = 0`.
+pub const COMPUTE_BUFFER_BASE_MIB: f64 = 150.0;
+
+/// Per-context-token part of the compute-buffer fallback, in MiB.
+pub const COMPUTE_BUFFER_PER_TOKEN_MIB: f64 = 0.05;
+
 /// Estimated llama.cpp compute buffer for a context of `n_ctx` tokens:
 /// 150 MiB base plus 0.05 MiB per context token.
 ///
 /// Measured in the GPU spike; the earlier 300 MiB + 0.1 MiB/token estimate was
-/// about twice the real usage and needlessly kept layers on the CPU.
+/// about twice the real usage and needlessly kept layers on the CPU. This is
+/// the *fallback*: when a `bench --device gpu` log carries llama.cpp's own
+/// `compute buffer size = … MiB` line, [`compute_buffer_bytes`] uses that
+/// measured value instead and the report says so.
 pub fn default_compute_buffer_bytes(n_ctx: u32) -> f64 {
     const MIB: f64 = 1024.0 * 1024.0;
-    150.0 * MIB + 0.05 * MIB * n_ctx as f64
+    COMPUTE_BUFFER_BASE_MIB * MIB + COMPUTE_BUFFER_PER_TOKEN_MIB * MIB * n_ctx as f64
+}
+
+/// Compute buffer to plan with: llama.cpp's measured value when a bench log
+/// supplied one, else the documented [`default_compute_buffer_bytes`] formula.
+///
+/// The measured value is only trusted when it is finite and positive; a
+/// mis-parsed or absent log therefore degrades to the fallback instead of
+/// producing a nonsense VRAM budget.
+pub fn compute_buffer_bytes(n_ctx: u32, measured_bytes: Option<f64>) -> f64 {
+    measured_bytes
+        .filter(|bytes| bytes.is_finite() && *bytes > 0.0)
+        .unwrap_or_else(|| default_compute_buffer_bytes(n_ctx))
+}
+
+/// Whether a compute-buffer figure came from llama.cpp's own log or the
+/// documented fallback formula. Echoed in reports so the VRAM fit is never
+/// dressed up as a measurement it is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeBufferSource {
+    /// Parsed from a verbose llama.cpp log (`compute buffer size = …`).
+    Measured,
+    /// [`default_compute_buffer_bytes`]: 150 MiB + 0.05 MiB/token.
+    #[default]
+    Estimated,
+}
+
+impl ComputeBufferSource {
+    /// Human label used by the pretty output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Measured => "measured",
+            Self::Estimated => "estimated",
+        }
+    }
+}
+
+/// VRAM footprint of one GPU config versus the free VRAM it was planned for.
+///
+/// The numbers are the ones [`max_gpu_layers`] and [`vram_needed_bytes`]
+/// already use, surfaced so a user can see *how close* a config is to the
+/// edge (`free − needed`) instead of only a yes/no fit.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VramFit {
+    /// Offloaded weight share in bytes.
+    #[serde(default)]
+    pub weight_bytes: f64,
+    /// Offloaded KV-cache share in bytes.
+    #[serde(default)]
+    pub kv_bytes: f64,
+    /// Compute buffer in bytes (measured or estimated, see `source`).
+    #[serde(default)]
+    pub compute_buffer_bytes: f64,
+    /// `weight_bytes + kv_bytes + compute_buffer_bytes`.
+    #[serde(default)]
+    pub needed_bytes: f64,
+    /// Free VRAM the plan started from.
+    #[serde(default)]
+    pub free_bytes: f64,
+    /// `free_bytes - VRAM_SAFETY_MARGIN_BYTES`, what the layers may use.
+    #[serde(default)]
+    pub budget_bytes: f64,
+    /// `budget_bytes - needed_bytes`; negative means it does not fit.
+    #[serde(default)]
+    pub margin_bytes: f64,
+    /// Layers actually offloaded (`0..=n_layers + 1`).
+    #[serde(default)]
+    pub gpu_layers: u32,
+    /// `n_layers + 1`, the most llama.cpp can offload.
+    #[serde(default)]
+    pub offloadable_layers: u32,
+    /// True when `needed_bytes <= budget_bytes`.
+    #[serde(default)]
+    pub fits: bool,
+    /// Whether the compute buffer was measured or estimated.
+    #[serde(default)]
+    pub compute_buffer_source: ComputeBufferSource,
+}
+
+impl VramFit {
+    /// Build a fit check for one GPU config, or `None` when an input is
+    /// unusable (zero layers/free VRAM or a non-finite footprint).
+    pub fn new(
+        weight_bytes: f64,
+        n_layers: u32,
+        gpu_layers: u32,
+        kv_total_bytes: f64,
+        compute_buffer_bytes: f64,
+        compute_buffer_source: ComputeBufferSource,
+        free_bytes: u64,
+    ) -> Option<Self> {
+        if n_layers == 0
+            || !weight_bytes.is_finite()
+            || weight_bytes < 0.0
+            || !kv_total_bytes.is_finite()
+            || kv_total_bytes < 0.0
+            || !compute_buffer_bytes.is_finite()
+            || compute_buffer_bytes < 0.0
+            || free_bytes == 0
+        {
+            return None;
+        }
+        let offloadable = offload_layers(n_layers);
+        let gpu_layers = gpu_layers.min(offloadable);
+        let frac = split_fraction(gpu_layers, n_layers);
+        let offloaded_weights = weight_bytes * GPU_RESIDENT_WEIGHT_FRACTION * frac;
+        let offloaded_kv = kv_total_bytes * frac;
+        let needed_bytes = offloaded_weights + offloaded_kv + compute_buffer_bytes;
+        let free = free_bytes as f64;
+        let budget_bytes = free - VRAM_SAFETY_MARGIN_BYTES as f64;
+        let margin_bytes = budget_bytes - needed_bytes;
+        if !needed_bytes.is_finite() {
+            return None;
+        }
+        Some(Self {
+            weight_bytes: offloaded_weights,
+            kv_bytes: offloaded_kv,
+            compute_buffer_bytes,
+            needed_bytes,
+            free_bytes: free,
+            budget_bytes,
+            margin_bytes,
+            gpu_layers,
+            offloadable_layers: offloadable,
+            fits: needed_bytes <= budget_bytes,
+            compute_buffer_source,
+        })
+    }
+
+    /// Warning text for a config that does not fit, or `None` when it does.
+    pub fn warning(&self) -> Option<String> {
+        (!self.fits).then(|| {
+            format!(
+                "VRAM over budget: needs {:.2} GB, budget {:.2} GB (free {:.2} GB − {:.2} GB margin, {})",
+                self.needed_bytes / 1e9,
+                self.budget_bytes / 1e9,
+                self.free_bytes / 1e9,
+                VRAM_SAFETY_MARGIN_BYTES as f64 / 1e9,
+                self.compute_buffer_source.as_str(),
+            )
+        })
+    }
 }
 
 /// Largest number of GPU layers (`0..=n_layers + 1`) whose VRAM footprint fits
@@ -462,6 +615,71 @@ mod tests {
         let at_4096 = default_compute_buffer_bytes(4096);
         assert!((at_4096 - (150.0 + 0.05 * 4096.0) * 1024.0 * 1024.0).abs() < 1e-6);
         assert!(default_compute_buffer_bytes(8192) > at_4096);
+    }
+
+    #[test]
+    fn measured_compute_buffer_wins_over_the_formula() {
+        let measured = 512.0 * 1024.0 * 1024.0;
+        assert!((compute_buffer_bytes(4096, Some(measured)) - measured).abs() < 1e-9);
+        // A bad measurement degrades to the documented fallback.
+        for bad in [None, Some(0.0), Some(-1.0), Some(f64::NAN)] {
+            let got = compute_buffer_bytes(4096, bad);
+            assert!((got - default_compute_buffer_bytes(4096)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn vram_fit_reports_the_free_minus_needed_margin() {
+        let kv = 805_306_368.0;
+        let weight = 8_988_110_976.0;
+        let compute = default_compute_buffer_bytes(4096);
+        let free = 5_921 * 1024 * 1024;
+        let fit = VramFit::new(
+            weight,
+            48,
+            28,
+            kv,
+            compute,
+            ComputeBufferSource::Estimated,
+            free,
+        )
+        .expect("fit");
+        assert_eq!(fit.gpu_layers, 28);
+        assert_eq!(fit.offloadable_layers, 49);
+        let frac = 28.0 / 49.0;
+        assert!(
+            (fit.needed_bytes - ((weight * GPU_RESIDENT_WEIGHT_FRACTION + kv) * frac + compute))
+                .abs()
+                < 1e-6
+        );
+        assert!((fit.margin_bytes - (fit.budget_bytes - fit.needed_bytes)).abs() < 1e-6);
+        assert!(fit.fits);
+        assert!(fit.warning().is_none());
+    }
+
+    #[test]
+    fn vram_fit_flags_an_over_budget_config() {
+        let free = 2_000 * 1024 * 1024;
+        let fit = VramFit::new(
+            8_000_000_000.0,
+            48,
+            49,
+            0.0,
+            400_000_000.0,
+            ComputeBufferSource::Measured,
+            free,
+        )
+        .expect("fit");
+        assert!(!fit.fits);
+        let warning = fit.warning().expect("over budget warning");
+        assert!(warning.contains("VRAM over budget"), "{warning}");
+        assert!(warning.contains("measured"), "{warning}");
+    }
+
+    #[test]
+    fn vram_fit_rejects_unusable_inputs() {
+        assert!(VramFit::new(1.0, 0, 0, 0.0, 0.0, ComputeBufferSource::Estimated, 1).is_none());
+        assert!(VramFit::new(1.0, 1, 0, 0.0, 0.0, ComputeBufferSource::Estimated, 0).is_none());
     }
 
     #[test]

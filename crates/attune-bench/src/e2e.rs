@@ -46,7 +46,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::llama::{self, parse_perf, stderr_tail, LlamaProbeReport, PerfSummary};
+use crate::llama::{
+    self, parse_compute_buffer_bytes, parse_perf, stderr_tail, LlamaProbeReport, PerfSummary,
+};
 use crate::monitor::{Monitor, SysinfoSampler, DEFAULT_INTERVAL_MS};
 use crate::BenchError;
 
@@ -208,6 +210,11 @@ pub struct E2eResult {
     /// in milliseconds. `0.0` in reports written before this field existed.
     #[serde(default)]
     pub elapsed_ms: f64,
+    /// llama.cpp's own compute-buffer size in bytes, parsed from the verbose
+    /// log (`compute buffer size = … MiB`) when it printed one. `None` keeps
+    /// the documented estimate in `attune-estimate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_buffer_bytes: Option<f64>,
 }
 
 impl E2eResult {
@@ -458,6 +465,7 @@ pub fn run_e2e(cli: &Path, cfg: &E2eConfig) -> Result<E2eResult, BenchError> {
         cpu_avg_pct: resources.cpu_avg_pct,
         power_avg_watts: resources.power_avg_watts,
         elapsed_ms,
+        compute_buffer_bytes: parse_compute_buffer_bytes(&stderr),
     })
 }
 
@@ -673,6 +681,7 @@ mod tests {
             cpu_avg_pct: 0.0,
             power_avg_watts: None,
             elapsed_ms: 0.0,
+            compute_buffer_bytes: None,
         };
         assert!(complete.is_complete());
 
@@ -850,6 +859,7 @@ mod tests {
             cpu_avg_pct: 75.0,
             power_avg_watts: Some(42.5),
             elapsed_ms: 12_345.0,
+            compute_buffer_bytes: None,
         };
         let json = serde_json::to_string(&result).expect("serialize");
         for key in [
@@ -949,6 +959,7 @@ mod tests {
             cpu_avg_pct: 710.0,
             power_avg_watts: None,
             elapsed_ms: 26_000.0,
+            compute_buffer_bytes: None,
         }
     }
 

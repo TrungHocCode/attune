@@ -355,6 +355,7 @@ mod tests {
             cpu_avg_pct: 70.0,
             power_avg_watts: None,
             elapsed_ms: 0.0,
+            compute_buffer_bytes: None,
         }
     }
 
@@ -453,6 +454,10 @@ mod tests {
             effective_vram_gbps: 153.0,
             theoretical_vram_gbps: Some(192.0),
             eta_gpu: Some(0.80),
+            measured_prefill_tps: None,
+            compute_buffer_bytes: None,
+            server: None,
+            decode_source: Some("cli".into()),
         };
         let report = BenchReport {
             schema: SCHEMA.to_string(),

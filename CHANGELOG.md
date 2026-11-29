@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+Prediction honesty batch: predictions now say which device they model, use llama.cpp's measured compute buffer and direct prefill when a GPU bench supplies them, and calibrate `eta_gpu` from the same `llama-server` harness `serve` runs instead of only `llama-cli`.
+
+### Added
+- **`estimate --device auto|cpu|gpu`.** `gpu` predicts the GPU/CPU layer split from the existing split model and fails with a fix hint when no GPU is usable; `auto` predicts both and picks the faster one, saying which. Human output and `EstimateInputs`/JSON carry a `Device:` label plus a `gpu` plan block (adapter, layers, prefill source).
+- **Measured VRAM fit.** `bench --device gpu` parses llama.cpp's own `compute buffer size = … MiB` from the verbose e2e log and stores it; `tune` and `estimate` use it instead of the 150 MiB + 0.05 MiB/token estimate when present. Every GPU report carries `vram_fit` with `free − needed = margin`, and `tune --verbose` prints that margin per config.
+- **Direct GPU prefill.** `bench --device gpu` also runs `llama-bench -p 512` and reports the measured pp tok/s next to the TTFT-derived figure; `tune` derives `prefill_tflops` from it instead of the 15 TFLOP/s constant.
+- **Server-based GPU calibration.** `bench --device gpu` spawns the managed GPU `llama-server` on an ephemeral loopback port, runs the fixed prompt once, records decode/prefill/TTFT and kills it. `effective_vram_gbps`/`eta_gpu` use that server measurement when available, keeping the `llama-cli` path as fallback (`decode_source` says which).
+
 Serving accuracy batch: a CPU project served with a GPU llama.cpp build from `PATH`, tuning ignored thread count, `--verify` skipped GPU configs, the balanced objective buried throughput, and chat never reported how real speed compared to the prediction.
 
 ### Fixed

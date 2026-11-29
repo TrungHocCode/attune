@@ -489,6 +489,7 @@ mod tests {
             cpu_avg_pct: 0.0,
             power_avg_watts: None,
             elapsed_ms: 1.0,
+            compute_buffer_bytes: None,
         }
     }
 

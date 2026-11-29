@@ -88,12 +88,13 @@ and `--all` lists every model and quant.
 
 attune uses your NVIDIA GPU automatically when it has one (via llama.cpp's Vulkan build). AMD GPUs get the Vulkan build installed too, but tuning and serving stay on the CPU for now because their VRAM can't be detected yet. If the model doesn't fit in VRAM, attune splits it between GPU and CPU.
 
-You can choose with `--device` on `recommend`, `tune`, `run` and `serve`:
+You can choose with `--device` on `estimate`, `recommend`, `tune`, `run` and `serve`:
 
 ```powershell
 attune run qwen3-4b-instruct-2507                  # auto: GPU when usable
 attune run qwen3-4b-instruct-2507 --device cpu     # always on the CPU
 attune run qwen3-4b-instruct-2507 --device gpu     # must use the GPU (explains what is missing)
+attune estimate --model qwen3-4b --device gpu      # split prediction for the GPU
 attune setup --gpu cuda                            # optional: NVIDIA CUDA build (~660 MB, faster prefill)
 ```
 

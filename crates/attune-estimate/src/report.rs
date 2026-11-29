@@ -4,6 +4,7 @@ use attune_bench::bandwidth::KernelStats;
 use serde::{Deserialize, Serialize};
 
 use crate::calibrate::CalibratedInputs;
+use crate::gpu::VramFit;
 use crate::model::Quant;
 use crate::SCHEMA;
 
@@ -190,6 +191,38 @@ pub struct EstimateInputs {
     /// was unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub int8_gops: Option<f64>,
+    /// Device the prediction was built for: `"cpu"` or `"gpu"`. Additive:
+    /// older report JSON without this field parses with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+/// GPU plan a prediction was built from (`estimate --device gpu`).
+///
+/// Additive: older report JSON has no `gpu` object and parses with `None`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuPlanInfo {
+    /// Adapter name as detected.
+    #[serde(default)]
+    pub name: String,
+    /// Free VRAM the layer plan started from.
+    #[serde(default)]
+    pub vram_free_bytes: u64,
+    /// Effective VRAM bandwidth in decimal GB/s.
+    #[serde(default)]
+    pub vram_gbps: f64,
+    /// Layers offloaded (`0..=offloadable_layers`).
+    #[serde(default)]
+    pub gpu_layers: u32,
+    /// `n_layers + 1`, the most llama.cpp can offload.
+    #[serde(default)]
+    pub offloadable_layers: u32,
+    /// Effective prefill throughput used for TTFT, decimal TFLOP/s.
+    #[serde(default)]
+    pub prefill_tflops: f64,
+    /// True when `prefill_tflops` came from a direct `llama-bench -p` run.
+    #[serde(default)]
+    pub prefill_measured: bool,
 }
 
 /// Whether the model fits in the RAM available on this machine.
@@ -337,6 +370,13 @@ pub struct EstimateReport {
     /// succeeded. Absent from older JSON and when the HAL could not read RAM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_fit: Option<RamFit>,
+    /// VRAM footprint versus free VRAM for a GPU prediction, including the
+    /// `free − needed` margin. Absent for CPU predictions and older JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_fit: Option<VramFit>,
+    /// GPU plan (adapter, layer split, prefill source) for a GPU prediction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<GpuPlanInfo>,
     /// Interval provenance / confidence level (M3 slice 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<Confidence>,
@@ -368,6 +408,8 @@ impl EstimateReport {
             inputs: None,
             calibration: None,
             ram_fit: None,
+            vram_fit: None,
+            gpu: None,
             confidence: None,
             warnings: Vec::new(),
         }
@@ -412,6 +454,22 @@ impl EstimateReport {
             self.warnings.push(warning);
         }
         self.ram_fit = Some(ram_fit);
+        self
+    }
+
+    /// Attach the VRAM fit check. A config that does not fit appends
+    /// [`VramFit::warning`] for the same reason as [`Self::with_ram_fit`].
+    pub fn with_vram_fit(mut self, vram_fit: VramFit) -> Self {
+        if let Some(warning) = vram_fit.warning() {
+            self.warnings.push(warning);
+        }
+        self.vram_fit = Some(vram_fit);
+        self
+    }
+
+    /// Attach the GPU plan behind a GPU prediction.
+    pub fn with_gpu_plan(mut self, gpu: GpuPlanInfo) -> Self {
+        self.gpu = Some(gpu);
         self
     }
 
@@ -511,6 +569,7 @@ mod tests {
                 ctx: Some(2048),
                 ctx_max: Some(131_072),
                 int8_gops: None,
+                device: None,
             })
             .with_prefill_ms(2764.8)
             .with_ridge(2.5, 33.333_333)
@@ -583,6 +642,7 @@ mod tests {
                 ctx: Some(2048),
                 ctx_max: Some(131_072),
                 int8_gops: None,
+                device: None,
             })
             .with_prefill_ms(2764.8)
             .with_ridge(2.5, 33.333_333);

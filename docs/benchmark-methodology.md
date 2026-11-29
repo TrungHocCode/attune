@@ -544,3 +544,32 @@ attributable to #150 or #151.
 4.9 vs 7.2–7.4, 1.5×.
 
 Raw per-run JSON/logs are kept outside the repo.
+
+## Prediction honesty rerun (2026-11-29)
+
+After the split model and post-0.7.1 fixes, `bench --device gpu` on the
+reference machine (Core 5 210H, RTX 4050 Laptop 6 GB, Vulkan b11804) ran
+Qwen3 4B Q4_K_M three ways: the existing `llama-cli` e2e, a direct
+`llama-bench -p 512`, and a served `llama-server` completion on an ephemeral
+loopback port (464-461 prompt / 128 gen tokens, ctx 2048):
+
+| Path | Decode tok/s | Prefill tok/s | TTFT ms |
+|---|---|---|---|
+| `llama-cli` e2e (TTFT-derived prefill) | 52.9 | 1545 | 300.3 |
+| `llama-bench -p 512` | - | 1929 | - |
+| `llama-server` completion | 53.2 | 1483 | 310.8 |
+
+The server and cli decode agree within 0.5% here (the #142 2x gap was a
+CPU-serve issue), so `eta_gpu` now calibrates from the server number
+(`53.2 x 2.497 GB = 132.7 GB/s`, eta 0.69 of 192) with cli as fallback.
+
+The verbose log reported `compute buffer size = 79 MiB` at ctx 2048, much
+below the documented fallback (`150 MiB + 0.05 MiB/token` = 252 MiB). The
+bench stores that measured value and `tune --verbose` prints the resulting
+margin per config, e.g. `ctx 4096 37/37 layers: 6.21 - 2.98 = +2.69 GB`.
+Measured prefill is `2 x 4.022e9 x 1929 / 1e12 = 15.5 TFLOP/s`, replacing
+the 15 TFLOP/s constant for GPU TTFT in `tune` and `estimate`.
+
+`estimate --model Qwen3-4B-Q4_K_M.gguf --device gpu --bench-json <bench>`
+then predicts 63.2 tok/s and a 265.5 ms TTFT with the measured 15.5 TFLOP/s
+and 79 MiB buffer, and reports the margin instead of a bare fit flag.

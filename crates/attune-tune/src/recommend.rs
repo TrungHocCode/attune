@@ -459,6 +459,7 @@ mod tests {
             vram_free_bytes: 5_921 * 1024 * 1024,
             vram_gbps: 163.0,
             prefill_tflops: 15.0,
+            compute_buffer_bytes: None,
         }
     }
 

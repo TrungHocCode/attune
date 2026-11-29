@@ -133,6 +133,11 @@ pub enum Command {
         /// explicit value always wins.
         #[arg(long, value_name = "N")]
         ctx: Option<u32>,
+        /// Where to predict: `auto` (the better predicted of CPU/GPU when a
+        /// GPU is usable), `cpu` (today's roofline) or `gpu` (layer split;
+        /// fails with a fix hint when no GPU is usable)
+        #[arg(long, value_enum, default_value = "auto")]
+        device: tune::TuneDevice,
         /// Saved `attune bench --json` report to calibrate against. Accepts
         /// either a bare report or the `{ "bench": … }` envelope written by
         /// `attune bench --model --save`. A full report also supplies the
@@ -437,6 +442,7 @@ pub fn dispatch(command: Command) -> Result<()> {
             calibrate,
             bench_quant,
             refresh_catalog,
+            device,
             json,
         } => estimate::run(
             model.as_deref(),
@@ -453,6 +459,7 @@ pub fn dispatch(command: Command) -> Result<()> {
             bench_quant.as_deref(),
             calibrate,
             refresh_catalog,
+            device,
             json,
         ),
         Command::Serve {
@@ -707,6 +714,23 @@ mod tests {
         match cli.command {
             Command::Tune { device, .. } => assert_eq!(device, super::tune::TuneDevice::Auto),
             _ => panic!("expected the tune subcommand"),
+        }
+    }
+
+    #[test]
+    fn estimate_parses_the_device_flag_and_defaults_to_auto() {
+        let cli =
+            crate::Cli::try_parse_from(["attune", "estimate", "--model", "x", "--device", "gpu"])
+                .expect("estimate should parse --device");
+        match cli.command {
+            Command::Estimate { device, .. } => assert_eq!(device, super::tune::TuneDevice::Gpu),
+            _ => panic!("expected the estimate subcommand"),
+        }
+        let cli = crate::Cli::try_parse_from(["attune", "estimate", "--model", "x"])
+            .expect("estimate should parse without --device");
+        match cli.command {
+            Command::Estimate { device, .. } => assert_eq!(device, super::tune::TuneDevice::Auto),
+            _ => panic!("expected the estimate subcommand"),
         }
     }
 

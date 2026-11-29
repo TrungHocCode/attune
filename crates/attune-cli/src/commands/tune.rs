@@ -23,8 +23,9 @@ use attune_bench::e2e::{DEFAULT_GEN_TOKENS, DEFAULT_PROMPT_TOKENS};
 use attune_bench::gpu::GpuE2eResult;
 use attune_bench::{run_quick, BandwidthReport, BenchReport};
 use attune_estimate::{
-    gpu_bandwidth_gbps, kv_bytes_per_token, offload_layers, parse_bench_report, parse_quants,
-    weight_bytes_for, BenchCalibration, HwInputs, Quant, GPU_DECODE_EFFICIENCY,
+    compute_buffer_bytes, gpu_bandwidth_gbps, kv_bytes_per_token, kv_elem_bytes, offload_layers,
+    parse_bench_report, parse_quants, weight_bytes_for, BenchCalibration, ComputeBufferSource,
+    HwInputs, Quant, VramFit, GPU_DECODE_EFFICIENCY,
 };
 use attune_hal::cpu::{theoretical_fp32_gflops, BASELINE_CLOCK_GHZ};
 use attune_hal::{GpuDevice, HardwareInfo};
@@ -64,11 +65,11 @@ impl From<TuneDevice> for Device {
     }
 }
 
-/// Effective prefill throughput assumed for a GPU target (decimal TFLOP/s).
-/// Measured at ~15 TFLOP/s effective on an RTX 4050 Laptop Vulkan build; low
-/// confidence on other GPUs, so treat this as a rough constant until a GPU
-/// prefill calibration exists.
-const GPU_PREFILL_TFLOPS: f64 = 15.0;
+/// Fallback prefill throughput for a GPU target (decimal TFLOP/s).
+/// Used only when the `--bench-json` report has no direct `llama-bench -p`
+/// prefill measurement; measured at ~15 TFLOP/s effective on an RTX 4050
+/// Laptop Vulkan build, low confidence on other GPUs.
+pub(crate) const GPU_PREFILL_TFLOPS: f64 = 15.0;
 
 /// `engine.version` when no llama.cpp build was observed (no `--verify`, or
 /// every verification run failed), so the field says so instead of guessing.
@@ -334,7 +335,11 @@ impl GpuSelection {
 /// [`GPU_DECODE_EFFICIENCY`] because the roofline wants effective GB/s, not
 /// the marketing number. An unknown name with no measurement leaves the plan
 /// empty and names the GPU in `unknown_bandwidth`.
-fn select_gpu(devices: &[GpuDevice], bench: Option<&GpuE2eResult>) -> GpuSelection {
+fn select_gpu(
+    devices: &[GpuDevice],
+    bench: Option<&GpuE2eResult>,
+    params: Option<u64>,
+) -> GpuSelection {
     let Some(device) = devices.iter().find(|device| {
         matches!(device.vendor.as_str(), "nvidia" | "amd") && device.vram_free_bytes.is_some()
     }) else {
@@ -355,13 +360,23 @@ fn select_gpu(devices: &[GpuDevice], bench: Option<&GpuE2eResult>) -> GpuSelecti
             unknown_bandwidth: Some(device.name.clone()),
         };
     };
+    // A direct `llama-bench -p` prefill (#17) replaces the rough 15 TFLOP/s
+    // constant; without it the constant stays as a labelled estimate.
+    let prefill_tflops = bench
+        .and_then(|gpu| params.and_then(|params| gpu.measured_prefill_tflops(params)))
+        .filter(|tflops| tflops.is_finite() && *tflops > 0.0)
+        .unwrap_or(GPU_PREFILL_TFLOPS);
+    let compute_buffer_bytes = bench
+        .and_then(|gpu| gpu.compute_buffer_bytes)
+        .filter(|bytes| bytes.is_finite() && *bytes > 0.0);
     GpuSelection {
         plan: Some(GpuPlan {
             target: GpuTarget {
                 name: device.name.clone(),
                 vram_free_bytes,
                 vram_gbps,
-                prefill_tflops: GPU_PREFILL_TFLOPS,
+                prefill_tflops,
+                compute_buffer_bytes,
             },
             vram_total_bytes: device.vram_total_bytes.unwrap_or(vram_free_bytes),
         }),
@@ -370,7 +385,7 @@ fn select_gpu(devices: &[GpuDevice], bench: Option<&GpuE2eResult>) -> GpuSelecti
 }
 
 /// Actionable hint appended to every `--device gpu` planning failure.
-const GPU_FIX_HINT: &str = "fix: `attune setup --gpu auto`, or use --device cpu";
+pub(crate) const GPU_FIX_HINT: &str = "fix: `attune setup --gpu auto`, or use --device cpu";
 
 /// Decide the GPU for recommend mode from a [`GpuSelection`].
 ///
@@ -496,6 +511,88 @@ fn placement_label(ranked: &RankedConfig, n_layers: Option<u32>) -> String {
         format!("on GPU {}/{}", ranked.config.n_gpu_layers, layers)
     } else {
         "on CPU".to_string()
+    }
+}
+
+/// Verbose-only VRAM audit: `free − needed = margin` for every shown GPU
+/// config (#16).
+///
+/// The ranker prunes on the same numbers; printing them makes a config that
+/// barely fits (or missed by a few MB) visible instead of a silent yes/no.
+/// The compute buffer is llama.cpp's measured size when the bench log carried
+/// one, otherwise the documented estimate, and the header says which.
+fn push_vram_margins(
+    out: &mut String,
+    report: &TuneReport,
+    resolution: &ModelResolution,
+    gpu: &GpuTarget,
+    n_layers: Option<u32>,
+    shown: usize,
+) {
+    let Some(n_layers) = n_layers.filter(|&layers| layers > 0) else {
+        return;
+    };
+    let measured = gpu
+        .compute_buffer_bytes
+        .filter(|bytes| bytes.is_finite() && *bytes > 0.0);
+    let source = if measured.is_some() {
+        ComputeBufferSource::Measured
+    } else {
+        ComputeBufferSource::Estimated
+    };
+    let mut header = false;
+    let mut seen: Vec<(u32, u32, &'static str)> = Vec::new();
+    for ranked in report
+        .configs
+        .iter()
+        .take(shown)
+        .filter(|ranked| ranked.device == Device::Gpu)
+    {
+        let key = (
+            ranked.config.n_ctx,
+            ranked.config.n_gpu_layers,
+            ranked.config.cache_kv.as_str(),
+        );
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let weight_bytes =
+            weight_bytes_for(report.params, ranked.config.quant, resolution.weight_bytes);
+        // Resolution reports f16 KV per token; scale for the config's cache type.
+        let kv_per_token = resolution.kv_per_token * kv_elem_bytes(ranked.config.cache_kv) / 2.0;
+        let kv_total = kv_per_token * f64::from(ranked.config.n_ctx);
+        let compute = compute_buffer_bytes(ranked.config.n_ctx, measured);
+        let Some(fit) = VramFit::new(
+            weight_bytes,
+            n_layers,
+            ranked.config.n_gpu_layers,
+            kv_total,
+            compute,
+            source,
+            gpu.vram_free_bytes,
+        ) else {
+            continue;
+        };
+        if !header {
+            let _ = writeln!(
+                out,
+                "\nVRAM fit (free − needed = margin, compute buffer {} @ this ctx):",
+                source.as_str()
+            );
+            header = true;
+        }
+        let _ = writeln!(
+            out,
+            "  ctx {:>5} {:>3}/{} layers: {:.2} − {:.2} = {:+.2} GB{}",
+            ranked.config.n_ctx,
+            fit.gpu_layers,
+            fit.offloadable_layers,
+            fit.free_bytes / 1e9,
+            fit.needed_bytes / 1e9,
+            fit.margin_bytes / 1e9,
+            if fit.fits { "" } else { "  (over budget)" },
+        );
     }
 }
 
@@ -757,6 +854,11 @@ fn render_table(
             out,
             "Showing the top {shown} of {total} configs; pass --verbose to see all ranked configs and scores."
         );
+    }
+    if verbose {
+        if let Some(gpu) = gpu.filter(|_| report.configs.iter().any(|r| r.device == Device::Gpu)) {
+            push_vram_margins(&mut out, report, resolution, gpu, n_layers, shown);
+        }
     }
     let _ = writeln!(out);
     if show_verify {
@@ -1124,6 +1226,7 @@ pub fn run(
         let selection = select_gpu(
             &gpu_devices,
             bench.as_ref().and_then(|bench| bench.gpu.as_ref()),
+            None,
         );
         let gpu_plan = recommend_gpu_plan(device, selection)?;
         let gpu_target = gpu_plan.as_ref().map(|plan| &plan.target);
@@ -1148,6 +1251,7 @@ pub fn run(
     } = select_gpu(
         &gpu_devices,
         bench.as_ref().and_then(|bench| bench.gpu.as_ref()),
+        Some(resolution.params),
     );
     let mut gpu_note: Option<String> = None;
     let gpu_plan = match device {
@@ -1517,6 +1621,10 @@ mod tests {
             effective_vram_gbps,
             theoretical_vram_gbps: Some(192.0),
             eta_gpu: Some(effective_vram_gbps / 192.0),
+            measured_prefill_tps: None,
+            compute_buffer_bytes: None,
+            server: None,
+            decode_source: Some("cli".to_string()),
         }
     }
 
@@ -1655,6 +1763,7 @@ mod tests {
             vram_free_bytes: 6_200_000_000,
             vram_gbps: 163.2,
             prefill_tflops: GPU_PREFILL_TFLOPS,
+            compute_buffer_bytes: None,
         };
         let text = render_human(
             &report,
@@ -1684,7 +1793,7 @@ mod tests {
             Some(6_200_000_000),
             Some(6_442_450_944),
         )];
-        let selection = select_gpu(&devices, None);
+        let selection = select_gpu(&devices, None, None);
         let plan = selection.plan.expect("nvidia target");
         assert_eq!(plan.target.name, "NVIDIA GeForce RTX 4050 Laptop GPU");
         assert_eq!(plan.target.vram_free_bytes, 6_200_000_000);
@@ -1701,7 +1810,7 @@ mod tests {
     #[test]
     fn select_gpu_ignores_an_intel_only_machine() {
         let devices = [gpu_device("intel", "Intel UHD Graphics", Some(1), Some(1))];
-        let selection = select_gpu(&devices, None);
+        let selection = select_gpu(&devices, None, None);
         assert!(selection.plan.is_none());
         assert!(selection.unknown_bandwidth.is_none());
     }
@@ -1714,7 +1823,7 @@ mod tests {
             Some(8_000_000_000),
             Some(9_000_000_000),
         )];
-        let selection = select_gpu(&devices, None);
+        let selection = select_gpu(&devices, None, None);
         assert!(selection.plan.is_none());
         assert_eq!(
             selection.unknown_bandwidth.as_deref(),
@@ -1731,9 +1840,34 @@ mod tests {
             Some(6_442_450_944),
         )];
         let bench = gpu_bench(123.4);
-        let selection = select_gpu(&devices, Some(&bench));
+        let selection = select_gpu(&devices, Some(&bench), Some(4_022_468_096));
         let plan = selection.plan.expect("target from bench");
         assert!((plan.target.vram_gbps - 123.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn select_gpu_uses_measured_prefill_and_compute_buffer() {
+        let devices = [gpu_device(
+            "nvidia",
+            "NVIDIA GeForce RTX 4050 Laptop GPU",
+            Some(6_200_000_000),
+            Some(6_442_450_944),
+        )];
+        let mut bench = gpu_bench(163.2);
+        bench.measured_prefill_tps = Some(2_000.0);
+        bench.compute_buffer_bytes = Some(375.0 * 1024.0 * 1024.0);
+        let selection = select_gpu(&devices, Some(&bench), Some(4_022_468_096));
+        let plan = selection.plan.expect("target");
+        // 2 × 4.022e9 × 2000 / 1e12 = 16.09 TFLOP/s, not the 15 constant.
+        assert!(
+            (plan.target.prefill_tflops - 16.089_872_384).abs() < 1e-9,
+            "{}",
+            plan.target.prefill_tflops
+        );
+        assert_eq!(
+            plan.target.compute_buffer_bytes,
+            Some(375.0 * 1024.0 * 1024.0)
+        );
     }
 
     #[test]
@@ -1744,23 +1878,29 @@ mod tests {
             Some(6_200_000_000),
             Some(6_442_450_944),
         )];
-        assert!(recommend_gpu_plan(Device::Gpu, select_gpu(&devices, None))
-            .expect("gpu is usable")
-            .is_some());
+        assert!(
+            recommend_gpu_plan(Device::Gpu, select_gpu(&devices, None, None))
+                .expect("gpu is usable")
+                .is_some()
+        );
 
-        let err = recommend_gpu_plan(Device::Gpu, select_gpu(&[], None))
+        let err = recommend_gpu_plan(Device::Gpu, select_gpu(&[], None, None))
             .expect_err("gpu without a GPU must fail");
         let text = err.to_string();
         assert!(text.contains("no GPU detected"), "{text}");
         assert!(text.contains("attune setup --gpu auto"), "{text}");
         assert!(text.contains("--device cpu"), "{text}");
 
-        assert!(recommend_gpu_plan(Device::Auto, select_gpu(&[], None))
-            .expect("auto falls back")
-            .is_none());
-        assert!(recommend_gpu_plan(Device::Cpu, select_gpu(&devices, None))
-            .expect("cpu never needs a GPU")
-            .is_none());
+        assert!(
+            recommend_gpu_plan(Device::Auto, select_gpu(&[], None, None))
+                .expect("auto falls back")
+                .is_none()
+        );
+        assert!(
+            recommend_gpu_plan(Device::Cpu, select_gpu(&devices, None, None))
+                .expect("cpu never needs a GPU")
+                .is_none()
+        );
 
         let unknown = [gpu_device(
             "nvidia",
@@ -1768,7 +1908,7 @@ mod tests {
             Some(8_000_000_000),
             Some(9_000_000_000),
         )];
-        let err = recommend_gpu_plan(Device::Gpu, select_gpu(&unknown, None))
+        let err = recommend_gpu_plan(Device::Gpu, select_gpu(&unknown, None, None))
             .expect_err("unknown bandwidth is unusable");
         assert!(err.to_string().contains("Mystery GPU 9000"), "{err}");
     }
@@ -1865,5 +2005,32 @@ mod tests {
         assert!(text.contains("pruned 3 (1 OOM"), "{text}");
         assert_eq!(row_count(&text), 7, "{text}");
         assert!(!text.contains("pass --verbose"), "{text}");
+    }
+
+    #[test]
+    fn verbose_table_shows_the_vram_free_minus_needed_margin() {
+        let report = gpu_report_for("m");
+        let res = resolution("m", None);
+        let gpu = GpuTarget {
+            name: "NVIDIA GeForce RTX 4050 Laptop GPU".to_string(),
+            vram_free_bytes: 6_000_000_000,
+            vram_gbps: 163.2,
+            prefill_tflops: GPU_PREFILL_TFLOPS,
+            compute_buffer_bytes: None,
+        };
+        let text = render_human(
+            &report,
+            &res,
+            false,
+            Some(&gpu),
+            Some(48),
+            None,
+            &[],
+            0,
+            true,
+        );
+        assert!(text.contains("VRAM fit (free"), "{text}");
+        assert!(text.contains("− "), "{text}");
+        assert!(text.contains("compute buffer estimated"), "{text}");
     }
 }

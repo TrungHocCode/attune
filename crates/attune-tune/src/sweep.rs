@@ -2,7 +2,7 @@
 
 use attune_bench::e2e::E2eResult;
 use attune_estimate::{
-    default_compute_buffer_bytes, kv_elem_bytes, kv_filled_tokens, max_gpu_layers, offload_layers,
+    compute_buffer_bytes, kv_elem_bytes, kv_filled_tokens, max_gpu_layers, offload_layers,
     predict_decode_tps_from_bytes, predict_split_decode_tps, weight_bytes_for, BenchCalibration,
     CalibrationReport, HwInputs, Quant, RamFit, SplitInputs, GPU_RESIDENT_WEIGHT_FRACTION,
 };
@@ -156,6 +156,9 @@ pub struct GpuTarget {
     pub vram_gbps: f64,
     /// Effective prefill throughput in decimal TFLOP/s.
     pub prefill_tflops: f64,
+    /// llama.cpp's own compute-buffer size from a bench log, when available.
+    /// `None` keeps [`default_compute_buffer_bytes`] for the VRAM plan.
+    pub compute_buffer_bytes: Option<f64>,
 }
 
 /// Which device the sweep should plan for.
@@ -395,7 +398,7 @@ pub fn gpu_configs(
             model.weight_bytes_for(base.quant),
             n_layers,
             model.kv_per_token(base.cache_kv) * f64::from(base.n_ctx),
-            default_compute_buffer_bytes(base.n_ctx),
+            compute_buffer_bytes(base.n_ctx, gpu.compute_buffer_bytes),
             gpu.vram_free_bytes,
         );
 
@@ -745,6 +748,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use attune_estimate::default_compute_buffer_bytes;
 
     // Weights-only nominal model with the default 512/128 workload.
     fn rank_nominal(
@@ -1038,6 +1042,7 @@ mod tests {
                 cpu_avg_pct: 70.0,
                 power_avg_watts: None,
                 elapsed_ms: 0.0,
+                compute_buffer_bytes: None,
             }),
             gpu: None,
         }
@@ -1357,6 +1362,7 @@ mod tests {
             vram_free_bytes: 5_921 * 1024 * 1024,
             vram_gbps: 192.0 * attune_estimate::GPU_DECODE_EFFICIENCY,
             prefill_tflops: 15.0,
+            compute_buffer_bytes: None,
         }
     }
 
@@ -1498,6 +1504,41 @@ mod tests {
             );
             assert!(config.n_gpu_layers >= 1);
         }
+    }
+
+    #[test]
+    fn measured_compute_buffer_changes_the_layer_plan() {
+        let model = TuneModel {
+            params: 14_000_000_000,
+            weight_bytes: Some(8_988_110_976),
+            kv_f16_per_token: 196_608.0,
+            n_layers: Some(48),
+            thread_shape: None,
+        };
+        let base = rtx_4050();
+        // A tiny measured buffer (a real log never reports zero) frees the
+        // 150 MiB base + 0.05 MiB/token the fallback reserves.
+        let measured = GpuTarget {
+            compute_buffer_bytes: Some(1.0),
+            ..base.clone()
+        };
+        let (cpu_grid, _) = crate::expand_full_grid_with_quants(8, &[Quant::Q4_K_M]);
+        let default_configs = gpu_configs(&cpu_grid, &model, &base, 8);
+        let measured_configs = gpu_configs(&cpu_grid, &model, &measured, 8);
+        let max_of = |configs: &[TuneConfig], ctx: u32| {
+            configs
+                .iter()
+                .filter(|config| config.n_ctx == ctx)
+                .map(|config| config.n_gpu_layers)
+                .max()
+                .unwrap_or(0)
+        };
+        assert!(
+            measured_configs
+                .iter()
+                .any(|config| config.n_gpu_layers > max_of(&default_configs, config.n_ctx)),
+            "a smaller measured compute buffer must allow at least one more layer"
+        );
     }
 
     #[test]
