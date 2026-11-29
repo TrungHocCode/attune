@@ -110,6 +110,8 @@ impl CatalogArch {
             n_layer: self.n_layer,
             n_kv_heads: self.n_kv_heads,
             head_dim: self.head_dim,
+            // The catalog does not carry hybrid layer information yet.
+            kv_layers: None,
         }
     }
 }

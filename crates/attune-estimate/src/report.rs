@@ -748,6 +748,7 @@ mod tests {
             n_layer: 30,
             n_kv_heads: 5,
             head_dim: 64,
+            kv_layers: None,
         };
         let kv_per_token = crate::model::kv_bytes_per_token(&arch);
         let fit = RamFit::for_model(135_000_000, Quant::Q4_K_M, kv_per_token, 2048, 16e9)

@@ -256,6 +256,7 @@ mod tests {
             n_layer: 30,
             n_kv_heads: 5,
             head_dim: 64,
+            kv_layers: None,
         };
         let kv_per_token = kv_bytes_per_token(&arch);
         assert_eq!(kv_per_token, 38_400.0);

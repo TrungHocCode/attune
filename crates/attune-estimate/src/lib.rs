@@ -37,8 +37,9 @@ pub use model::{
     kv_elem_bytes, kv_filled_tokens, kv_total_bytes, parse_arch, parse_config_json, parse_model,
     parse_params, parse_quants, probe_gguf, probe_gguf_file, read_cache, resolve_hf_model,
     weight_bytes_for, write_cache, Arch, CachedConfig, ConfigSource, FetchedConfig, GgufFacts,
-    GgufProbe, ModelEntry, ModelSpec, Quant, ResolvedHfModel, ARCH_PRESETS, BITS_PER_WEIGHT,
-    CACHE_DIR, CACHE_FILE, CACHE_MAX_AGE_SECS, FETCH_TIMEOUT_SECS, MAX_HEADER_BYTES, MODEL_CATALOG,
+    GgufProbe, KvLayerMix, ModelEntry, ModelSpec, Quant, ResolvedHfModel, ARCH_PRESETS,
+    BITS_PER_WEIGHT, CACHE_DIR, CACHE_FILE, CACHE_MAX_AGE_SECS, FETCH_TIMEOUT_SECS,
+    MAX_HEADER_BYTES, MODEL_CATALOG, SLIDING_KV_LAYER_FRACTION,
 };
 pub use prefill::{predict_prefill_ms, predict_prefill_ms_quant};
 pub use report::{
