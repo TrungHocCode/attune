@@ -1,6 +1,6 @@
 # attune installer for Windows x64.
 #
-#   irm https://raw.githubusercontent.com/TrungHocCode/attune/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/TrungHocCode/attune/v0.7.1/install.ps1 | iex
 #
 # Environment overrides:
 #   ATTUNE_VERSION=v0.6.0   pin a release instead of using the latest one

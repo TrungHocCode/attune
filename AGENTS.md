@@ -61,6 +61,9 @@ Current phase: **post-M7 — no milestone in progress**. Next candidates are in 
 3. `CHANGELOG.md`: version entry complete; tag `v0.x.0` annotated and pushed.
 4. `AGENTS.md`: advance “Current phase” above.
 5. A milestone flips to ✅ only on **executed acceptance with posted numbers** — never on green tests alone (lesson from M2).
+6. Installer one-liners (`README.md`, `install.ps1`/`install.sh` header comments) must
+   point at the new tag, never `main` (supply-chain: unversioned `main` in a pipe-to-shell
+   is remote code execution on every past user).
 
 ## 5. Math Reference (plan §14 — use these, don't invent)
 
