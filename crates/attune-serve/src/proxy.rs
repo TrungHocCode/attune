@@ -89,7 +89,7 @@ impl ProxyState {
         }
     }
 
-    fn snapshot(&self) -> Snapshot {
+    pub(crate) fn snapshot(&self) -> Snapshot {
         self.metrics.snapshot(
             self.upstream_pid
                 .and_then(attune_hal::memory::process_rss_bytes),

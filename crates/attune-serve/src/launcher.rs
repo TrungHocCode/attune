@@ -382,6 +382,8 @@ pub struct Serving {
     pub guard: ServerGuard,
     /// The profile that was actually used (after any fallback was applied).
     pub profile: Profile,
+    /// File the profile was read from, for measured-performance write-back.
+    pub profile_path: PathBuf,
     /// `host:port` of the upstream server.
     pub upstream: String,
     /// Full `http://.../health` URL that was polled.
@@ -462,6 +464,57 @@ impl Serving {
             detail.push_str(name);
         }
         format!("GPU ({detail})")
+    }
+
+    /// Save the proxy's measured numbers into this profile (#12).
+    ///
+    /// Returns `None` when no completed request produced a decode rate, so a
+    /// server started and stopped without traffic never writes a zero block.
+    /// The write is additive: only `measured_performance` is inserted.
+    pub fn record_measurement(
+        &self,
+        snapshot: &crate::metrics::Snapshot,
+        source: &str,
+    ) -> Result<Option<Measurement>, ServeError> {
+        let Some(tok_s) = snapshot.tok_s else {
+            return Ok(None);
+        };
+        if snapshot.ok == 0 || tok_s.count == 0 || !tok_s.mean.is_finite() || tok_s.mean <= 0.0 {
+            return Ok(None);
+        }
+        let measured = attune_profile::MeasuredPerformance {
+            tok_s: tok_s.mean,
+            ttft_ms: snapshot.ttft_ms.map_or(0.0, |stats| stats.mean),
+            tpot_ms: snapshot.tpot_ms.map_or(0.0, |stats| stats.mean),
+            samples: u64::try_from(tok_s.count).unwrap_or(u64::MAX),
+            source: source.to_string(),
+            measured_at: attune_profile::now_unix(),
+        };
+        crate::profiles::record_measured(&self.profile_path, &measured)?;
+        Ok(Some(Measurement {
+            predicted_tok_s: self.profile.expected_performance.tok_s,
+            measured,
+        }))
+    }
+}
+
+/// Real serving numbers measured at the proxy, plus the prediction they are
+/// compared against (#12).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measurement {
+    /// Decode tok/s the profile predicted.
+    pub predicted_tok_s: f64,
+    /// What the proxy actually measured.
+    pub measured: attune_profile::MeasuredPerformance,
+}
+
+impl Measurement {
+    /// The user-facing one-liner.
+    pub fn summary(&self) -> String {
+        format!(
+            "predicted {:.1} vs measured {:.1} tok/s",
+            self.predicted_tok_s, self.measured.tok_s
+        )
     }
 }
 
@@ -635,7 +688,7 @@ pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
 
     let explicit = explicit_llama_server(options);
     let install_home = attune_fetch::home_dir().ok();
-    let (plan, binary) = resolve_launch_binary(
+    let (plan, binary, binary_warnings) = resolve_launch_binary(
         &profile,
         options.device,
         explicit.as_deref(),
@@ -670,6 +723,7 @@ pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
     };
     let mut prepared =
         prepare_profile(&profile, &current_fingerprint, ram_available, options.force);
+    prepared.warnings.extend(binary_warnings);
     if plan.cpu_override {
         prepared.warnings.push(CPU_OVERRIDE_NOTE.to_string());
     }
@@ -714,6 +768,7 @@ pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
     Ok(Serving {
         guard,
         profile: prepared.profile,
+        profile_path: options.profile.clone(),
         upstream: format!("{host}:{}", options.port),
         health_url,
         health_elapsed,
@@ -773,7 +828,7 @@ fn resolve_launch_binary(
     requested: ServeDevice,
     explicit: Option<&std::path::Path>,
     home: Option<&std::path::Path>,
-) -> Result<(ServePlan, PathBuf), ServeError> {
+) -> Result<(ServePlan, PathBuf, Vec<String>), ServeError> {
     let profile_device = profile.device();
 
     if let Some(binary) = explicit {
@@ -790,7 +845,7 @@ fn resolve_launch_binary(
         )
         .map_err(ServeError::InvalidConfig)?;
         let binary = resolve_llama_server(Some(binary))?;
-        return Ok((plan, binary));
+        return Ok((plan, binary, Vec::new()));
     }
 
     // CPU profiles (and a GPU profile forced to the CPU) use the CPU build and
@@ -798,8 +853,12 @@ fn resolve_launch_binary(
     if profile_device != "gpu" || requested == ServeDevice::Cpu {
         let plan = plan_serve(profile_device, &profile.engine.variant, requested, &[])
             .map_err(ServeError::InvalidConfig)?;
-        let binary = resolve_llama_server(None)?;
-        return Ok((plan, binary));
+        let selected = resolve_llama_server(None)?;
+        let env_set = std::env::var_os(ENV_LLAMA_SERVER).is_some();
+        let installed_cpu =
+            home.and_then(|home| attune_fetch::find_installed(home, "llama-server"));
+        let (binary, warnings) = prefer_cpu_build(selected, installed_cpu, env_set);
+        return Ok((plan, binary, warnings));
     }
 
     let builds = home.map(installed_gpu_builds).unwrap_or_default();
@@ -822,7 +881,52 @@ fn resolve_launch_binary(
                 plan.variant
             ))
         })?;
-    Ok((plan, binary))
+    Ok((plan, binary, Vec::new()))
+}
+
+/// Pick the CPU binary, avoiding a GPU build that PATH happened to win.
+///
+/// `resolve_llama_server` deliberately lets PATH win over the attune-managed
+/// install so a user-managed build keeps working. A GPU build on PATH is a
+/// legitimate choice for GPU profiles, but a CPU profile served with it runs
+/// CPU decode through the GPU build, which measured 4.9 tok/s against 11.6
+/// tok/s for the managed CPU build on the reference machine (#142). When the
+/// winner looks like a GPU build and a managed CPU build exists, use the CPU
+/// build and say so.
+///
+/// An explicit `--llama-server` never reaches this function; an
+/// `ATTUNE_LLAMA_SERVER` value is honoured (the user set it on purpose) but
+/// still warned about.
+fn prefer_cpu_build(
+    selected: PathBuf,
+    installed_cpu: Option<PathBuf>,
+    env_set: bool,
+) -> (PathBuf, Vec<String>) {
+    if !attune_backend::looks_like_gpu_build(&selected) {
+        return (selected, Vec::new());
+    }
+    let reason = format!(
+        "`{}` is a GPU llama.cpp build, which is much slower for CPU inference",
+        selected.display()
+    );
+    if env_set {
+        return (
+            selected,
+            vec![format!(
+                "{reason}; keeping it because ATTUNE_LLAMA_SERVER is set"
+            )],
+        );
+    }
+    match installed_cpu.filter(|cpu| cpu != &selected) {
+        Some(cpu) => (
+            cpu.clone(),
+            vec![format!(
+                "{reason}; using the installed CPU build `{}` (override with --llama-server)",
+                cpu.display()
+            )],
+        ),
+        None => (selected, vec![reason]),
+    }
 }
 
 /// Error text for a GPU build that lists no device.
@@ -1294,5 +1398,59 @@ Available devices:
             fingerprint_of("AMD Ryzen 9 7950X", 16, "AVX2", 33_500_000_000),
             "AMD Ryzen 9 7950X|16|AVX2|33500000000"
         );
+    }
+
+    // ---- CPU build selection (#142) ---------------------------------------
+
+    fn temp_binary_dir(tag: &str, gpu_lib: Option<&str>) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("attune-cpu-build-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("llama-server.exe"), b"x").expect("write binary");
+        std::fs::write(dir.join("ggml-cpu-alderlake.dll"), b"x").expect("write cpu lib");
+        if let Some(name) = gpu_lib {
+            std::fs::write(dir.join(name), b"x").expect("write gpu lib");
+        }
+        dir.join("llama-server.exe")
+    }
+
+    #[test]
+    fn a_gpu_build_on_path_yields_to_the_installed_cpu_build() {
+        let gpu = temp_binary_dir("path-gpu", Some("ggml-vulkan.dll"));
+        let cpu = temp_binary_dir("installed-cpu", None);
+
+        let (chosen, warnings) = prefer_cpu_build(gpu.clone(), Some(cpu.clone()), false);
+        assert_eq!(chosen, cpu);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("GPU llama.cpp build"), "{warnings:?}");
+        assert!(warnings[0].contains("installed CPU build"), "{warnings:?}");
+
+        // A CPU build is never swapped for another build.
+        let (chosen, warnings) = prefer_cpu_build(cpu.clone(), Some(cpu.clone()), false);
+        assert_eq!(chosen, cpu);
+        assert!(warnings.is_empty());
+
+        let _ = std::fs::remove_dir_all(gpu.parent().expect("parent"));
+        let _ = std::fs::remove_dir_all(cpu.parent().expect("parent"));
+    }
+
+    #[test]
+    fn a_gpu_build_selected_by_env_is_kept_but_warned_about() {
+        let gpu = temp_binary_dir("env-gpu", Some("ggml-cuda.dll"));
+        let cpu = temp_binary_dir("env-cpu", None);
+
+        let (chosen, warnings) = prefer_cpu_build(gpu.clone(), Some(cpu.clone()), true);
+        assert_eq!(chosen, gpu, "an explicit env choice must win");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("ATTUNE_LLAMA_SERVER"), "{warnings:?}");
+
+        // No managed CPU build at all: keep the GPU build, still warn.
+        let (chosen, warnings) = prefer_cpu_build(gpu.clone(), None, false);
+        assert_eq!(chosen, gpu);
+        assert_eq!(warnings.len(), 1);
+
+        let _ = std::fs::remove_dir_all(gpu.parent().expect("parent"));
+        let _ = std::fs::remove_dir_all(cpu.parent().expect("parent"));
     }
 }

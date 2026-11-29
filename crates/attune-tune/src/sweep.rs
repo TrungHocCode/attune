@@ -15,6 +15,84 @@ use crate::{Objective, TuneConfig, TuneError};
 /// whether a config can hold `prompt_tokens + gen_tokens`.
 pub const CTX_SAFETY_MARGIN: u64 = 32;
 
+/// Relative throughput of an E-core against a P-core in the thread model.
+///
+/// Apple-style "E cores are ~half a P core at the same clock" is too
+/// aggressive for Intel hybrid laptop CPUs, where E cores still sustain a
+/// useful share of memory bandwidth. 0.6 is a documented approximation, not a
+/// measurement: it keeps the model conservative enough that the full-core
+/// default is never ranked below a half-core config on decode alone (#9).
+pub const E_CORE_WEIGHT: f64 = 0.6;
+
+/// Physical/logical core counts used to model thread scaling in the estimate.
+///
+/// The CPU roofline is a bandwidth model and originally ignored `n_threads`
+/// entirely, so every thread count tied and only the grid order decided. That
+/// is wrong for prefill (compute-bound) and for hybrid P/E CPUs, where the
+/// physical-core count includes slower E cores. This shape adds the missing
+/// term without measuring anything.
+///
+/// The P/E split is inferred the same way Intel hybrid parts are built: only P
+/// cores have SMT, so `P = logical − physical` and `E = physical − P`. A CPU
+/// whose logical count equals its physical count is treated as homogeneous
+/// (no E-core discount), which is the safe assumption for older parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadShape {
+    /// Physical cores (`n_threads` at the top of the grid).
+    pub physical_cores: u32,
+    /// Logical processors (SMT threads included).
+    pub logical_cores: u32,
+}
+
+impl ThreadShape {
+    /// Clamp a detected pair into a usable shape.
+    pub fn new(physical_cores: u32, logical_cores: u32) -> Self {
+        let physical = physical_cores.max(1);
+        Self {
+            physical_cores: physical,
+            logical_cores: logical_cores.max(physical),
+        }
+    }
+
+    /// P-core-equivalent count after discounting E cores.
+    ///
+    /// * `8 physical / 12 logical` → 4 P + 4 E → `4 + 0.6 × 4 = 6.4`.
+    /// * `8 / 16` (8 P cores with SMT) → 8.
+    /// * `8 / 8` (homogeneous) → 8.
+    pub fn effective_cores(self) -> f64 {
+        let physical = f64::from(self.physical_cores);
+        let logical = f64::from(self.logical_cores);
+        if logical <= physical {
+            return physical;
+        }
+        let p_cores = (logical - physical).min(physical);
+        let e_cores = physical - p_cores;
+        if e_cores <= 0.0 {
+            physical
+        } else {
+            p_cores + E_CORE_WEIGHT * e_cores
+        }
+    }
+
+    /// `(decode, prefill)` efficiency in `0.0..=1.0` for `n_threads`.
+    ///
+    /// Prefill is compute-bound and scales almost linearly up to the effective
+    /// core count; decode is bandwidth-bound, so half the threads keep most of
+    /// the bandwidth (`sqrt` curve). Both cap at 1.0: oversubscribing past the
+    /// effective cores does not make inference faster, and the model must
+    /// never reward it.
+    pub fn efficiency(self, n_threads: u32) -> (f64, f64) {
+        let effective = self.effective_cores();
+        if effective <= 0.0 {
+            return (1.0, 1.0);
+        }
+        let ratio = f64::from(n_threads.max(1)) / effective;
+        let prefill = ratio.min(1.0);
+        let decode = ratio.sqrt().min(1.0);
+        (decode, prefill)
+    }
+}
+
 /// What the sweep needs to know about the model's bytes.
 ///
 /// `weight_bytes` is the GGUF file size when the source is a file (it replaces
@@ -29,6 +107,9 @@ pub struct TuneModel {
     /// Number of transformer layers when the architecture is known; `None`
     /// disables GPU layer planning and split predictions.
     pub n_layers: Option<u32>,
+    /// Thread topology for the CPU thread term; `None` keeps the legacy
+    /// thread-blind estimate (used by callers that do not detect cores).
+    pub thread_shape: Option<ThreadShape>,
 }
 
 impl TuneModel {
@@ -39,7 +120,14 @@ impl TuneModel {
             weight_bytes: None,
             kv_f16_per_token: 0.0,
             n_layers: None,
+            thread_shape: None,
         }
+    }
+
+    /// Thread factors for one config; `(1, 1)` when no shape was detected.
+    fn thread_factors(&self, n_threads: u32) -> (f64, f64) {
+        self.thread_shape
+            .map_or((1.0, 1.0), |shape| shape.efficiency(n_threads))
     }
 
     /// Weight bytes for `quant`: the file size when known, else nominal.
@@ -459,7 +547,9 @@ pub fn prune(
 ///   filled length `prompt_tokens + gen_tokens / 2` (capped at `n_ctx`), using
 ///   each config's own KV cache element size; no `Arch` means no KV term;
 /// - TTFT is [`predict_prefill_ms_quant`] for the prompt (`prompt_tokens`,
-///   clamped to `n_ctx`), the same model `attune estimate` uses;
+///   clamped to `n_ctx`), divided by the prefill thread efficiency and scaled
+///   by the decode thread factor when [`TuneModel::thread_shape`] is known
+///   (see [`ThreadShape`]); with no shape both factors are `1.0`;
 /// - RAM fit and the near-ceiling score penalty count weights plus the KV
 ///   cache for the full `n_ctx` window.
 ///
@@ -529,17 +619,18 @@ pub fn rank_by_estimate(
             (decode_tps, prefill_secs * 1000.0)
         } else {
             // Decode reads the expected filled KV; RAM fit below uses the full window.
+            let (decode_factor, prefill_factor) = model.thread_factors(config.n_threads);
             let decode_tps = predict_decode_tps_from_bytes(
                 weight_bytes,
                 hw.bw_gbps,
                 kv_per_token,
                 kv_filled_tokens(prompt_tokens, gen_tokens, config.n_ctx),
-            )?;
+            )? * decode_factor;
             let ttft_ms = hw.predict_prefill_ms(
                 model.params,
                 prompt_tokens.min(u64::from(config.n_ctx)),
                 config.quant,
-            )?;
+            )? / prefill_factor;
             (decode_tps, ttft_ms)
         };
 
@@ -1155,6 +1246,7 @@ mod tests {
             weight_bytes: Some(103_700_000),
             kv_f16_per_token: 100_000.0,
             n_layers: None,
+            thread_shape: None,
         }
     }
 
@@ -1283,6 +1375,7 @@ mod tests {
             // 36 layers × 8 KV heads × 128 dim × 2 (K+V) × 2 bytes.
             kv_f16_per_token: 147_456.0,
             n_layers: Some(36),
+            thread_shape: None,
         }
     }
 
@@ -1382,6 +1475,7 @@ mod tests {
             // 48 layers × 8 KV heads × 128 dim × 2 (K+V) × 2 bytes.
             kv_f16_per_token: 196_608.0,
             n_layers: Some(48),
+            thread_shape: None,
         };
         let gpu = rtx_4050();
         let (cpu_grid, _) = crate::expand_full_grid_with_quants(8, &[Quant::Q4_K_M]);
@@ -1500,5 +1594,117 @@ mod tests {
         assert_eq!(kept, vec![gpu]);
         assert_eq!(pruned.len(), 1);
         assert_eq!(pruned[0].1, PruneReason::Oom);
+    }
+
+    // ---- thread term (#9) ---------------------------------------------------
+
+    #[test]
+    fn hybrid_split_discounts_e_cores() {
+        // 8 physical / 12 logical: 4 P + 4 E → 4 + 0.6 × 4 = 6.4.
+        let hybrid = ThreadShape::new(8, 12);
+        assert!((hybrid.effective_cores() - 6.4).abs() < 1e-9);
+        assert_eq!(ThreadShape::new(8, 16).effective_cores(), 8.0);
+        assert_eq!(ThreadShape::new(8, 8).effective_cores(), 8.0);
+        assert_eq!(ThreadShape::new(0, 0).effective_cores(), 1.0);
+    }
+
+    #[test]
+    fn thread_efficiency_caps_at_full_cores_and_discounts_half() {
+        let hybrid = ThreadShape::new(8, 12);
+        // Full threads are never penalised: E cores are already discounted in
+        // the effective count, so 8 threads exceed it and cap at 1.0.
+        assert_eq!(hybrid.efficiency(8), (1.0, 1.0));
+        assert_eq!(hybrid.efficiency(16), (1.0, 1.0));
+        // Half threads: prefill scales linearly, decode only by sqrt.
+        let (decode, prefill) = hybrid.efficiency(4);
+        assert!((decode - (4.0_f64 / 6.4).sqrt()).abs() < 1e-9, "{decode}");
+        assert!((prefill - 0.625).abs() < 1e-9, "{prefill}");
+        // A homogeneous CPU keeps the same shape without an E-core discount.
+        let homogeneous = ThreadShape::new(8, 8);
+        assert_eq!(homogeneous.efficiency(8), (1.0, 1.0));
+        let (decode, prefill) = homogeneous.efficiency(4);
+        assert!((decode - 0.5_f64.sqrt()).abs() < 1e-9);
+        assert!((prefill - 0.5).abs() < 1e-9);
+    }
+
+    fn threaded_model(shape: ThreadShape) -> TuneModel {
+        TuneModel {
+            params: 4_000_000_000,
+            weight_bytes: Some(2_400_000_000),
+            kv_f16_per_token: 100_000.0,
+            n_layers: None,
+            thread_shape: Some(shape),
+        }
+    }
+
+    #[test]
+    fn the_thread_term_makes_half_the_threads_rank_lower() {
+        let configs = [
+            TuneConfig::new(Quant::Q4_K_M, 2_048, 8, 512, Quant::Fp16),
+            TuneConfig::new(Quant::Q4_K_M, 2_048, 4, 512, Quant::Fp16),
+        ];
+        let model = threaded_model(ThreadShape::new(8, 12));
+        let ranked = rank_by_estimate(
+            &configs,
+            &model,
+            None,
+            hw33(),
+            16e9,
+            Objective::Throughput,
+            512,
+            128,
+        )
+        .expect("rank");
+
+        let full = &ranked[0];
+        let half = &ranked[1];
+        assert_eq!(full.config.n_threads, 8);
+        assert_eq!(half.config.n_threads, 4);
+        assert!(full.decode_tps > half.decode_tps, "{full:?} {half:?}");
+        assert!(full.ttft_ms < half.ttft_ms, "{full:?} {half:?}");
+        // Decode penalty is the sqrt of the prefill penalty, not linear.
+        let decode_ratio = half.decode_tps / full.decode_tps;
+        let ttft_ratio = full.ttft_ms / half.ttft_ms;
+        assert!(
+            (decode_ratio - ttft_ratio.sqrt()).abs() < 1e-9,
+            "decode {decode_ratio} vs sqrt(prefill) {ttft_ratio}"
+        );
+    }
+
+    #[test]
+    fn a_gpu_config_ignores_the_cpu_thread_shape() {
+        let config = TuneConfig {
+            n_gpu_layers: 24,
+            n_threads: 4,
+            ..TuneConfig::new(Quant::Q4_K_M, 4_096, 8, 512, Quant::Fp16)
+        };
+        let mut model = qwen3_8b();
+        model.thread_shape = Some(ThreadShape::new(8, 12));
+        let ranked = rank_by_estimate(
+            std::slice::from_ref(&config),
+            &model,
+            Some(&rtx_4050()),
+            hw33(),
+            16e9,
+            Objective::Throughput,
+            512,
+            128,
+        )
+        .expect("rank");
+        let mut blind = model;
+        blind.thread_shape = None;
+        let unthreaded = rank_by_estimate(
+            &[config],
+            &blind,
+            Some(&rtx_4050()),
+            hw33(),
+            16e9,
+            Objective::Throughput,
+            512,
+            128,
+        )
+        .expect("rank");
+        assert!((ranked[0].decode_tps - unthreaded[0].decode_tps).abs() < 1e-9);
+        assert!((ranked[0].ttft_ms - unthreaded[0].ttft_ms).abs() < 1e-9);
     }
 }

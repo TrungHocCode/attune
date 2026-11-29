@@ -37,10 +37,10 @@ pub mod shutdown;
 pub use chat::{parse_sse_line, ChatClient, ChatDelta, ChatStats, Message, SseEvent};
 pub use launcher::{
     fingerprint_of, fingerprint_of_gpu, launch, plan_serve, prepare_profile, resolve_model_file,
-    DownloadConsent, PreparedProfile, ReadyReport, ServeDevice, ServeOptions, ServePlan, Serving,
-    CPU_OVERRIDE_NOTE, CPU_PROFILE_ON_GPU, NO_GPU_BUILD,
+    DownloadConsent, Measurement, PreparedProfile, ReadyReport, ServeDevice, ServeOptions,
+    ServePlan, Serving, CPU_OVERRIDE_NOTE, CPU_PROFILE_ON_GPU, NO_GPU_BUILD,
 };
-pub use profiles::{profiles_dir, resolve_profile};
+pub use profiles::{profiles_dir, record_measured, resolve_profile};
 pub use server::{check_listen, Proxy, ProxyConfig};
 pub use shutdown::{install_shutdown, ShutdownSignal};
 
@@ -101,6 +101,14 @@ pub enum ServeError {
         arg: String,
         /// The file paths that were checked.
         candidates: String,
+    },
+    /// A measured-performance update could not be written back to the profile.
+    #[error("cannot update profile `{path}`: {message}")]
+    ProfileWrite {
+        /// Profile file being updated.
+        path: String,
+        /// What went wrong (I/O or JSON).
+        message: String,
     },
     /// Chat request, streaming or response handling failed.
     #[error("chat: {0}")]

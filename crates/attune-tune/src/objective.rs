@@ -7,7 +7,7 @@
 //! |--------------|----------------------------------------------------|
 //! | `throughput` | `decode_tps`                                       |
 //! | `latency`    | `-(ttft_ms + tpot_ms)`                             |
-//! | `balanced`   | `0.5 × tps/1000 − 0.5 × (ttft+tpot)/1000`          |
+//! | `balanced`   | `0.5 × tps/50 − 0.5 × (ttft+tpot)/10000`           |
 //!
 //! `tpot_ms` is `1000 / decode_tps` ([`tpot_ms_from_tps`]). `ram_penalty` is
 //! added to every objective as a subtraction:
@@ -39,10 +39,22 @@ pub const RAM_WARN_RATIO: f64 = 0.8;
 pub const RAM_PENALTY_SCALE: f64 = 10.0;
 
 /// Decode-throughput reference for the balanced blend, in tokens/second.
-pub const BALANCED_TPS_REF: f64 = 1_000.0;
+///
+/// Chosen at the low end of a *tuned* machine: a 4B Q4 model on a laptop CPU
+/// decodes at 10-15 tok/s and on a small GPU at 50-70 tok/s, so 50 tok/s keeps
+/// both in a useful range instead of the old 1000 tok/s, which made the
+/// throughput half roughly 500x smaller than the latency half at CPU scale
+/// (#11).
+pub const BALANCED_TPS_REF: f64 = 50.0;
 
 /// End-to-end token-latency reference for the balanced blend, in milliseconds.
-pub const BALANCED_LATENCY_REF_MS: f64 = 1_000.0;
+///
+/// One second per 500-token prompt on a CPU plus a few hundred milliseconds of
+/// decode is deliberately *not* the reference: prompt prefill is genuinely
+/// expensive and a 500 ms cap would make any long-context config lose to a
+/// tiny one regardless of decode. Ten seconds instead lets throughput count
+/// while a multi-second TTFT still costs real score.
+pub const BALANCED_LATENCY_REF_MS: f64 = 10_000.0;
 
 /// Weight of the throughput half of the balanced blend. The latency half gets
 /// `1 − BALANCED_TPS_WEIGHT`.
@@ -233,9 +245,27 @@ mod tests {
         assert!(Objective::Balanced.score(200.0, 100.0, true, 0.0) > base);
         assert!(Objective::Balanced.score(100.0, 50.0, true, 0.0) > base);
         // At both reference points the normalized blend is the weights' sum
-        // (the tiny gap is the 1000 tok/s tpot of 1 ms).
-        let reference = Objective::Balanced.score(1_000.0, 1_000.0, true, 0.0);
+        // (the tiny gap is the 1 ms tpot of the reference decode rate).
+        let reference =
+            Objective::Balanced.score(BALANCED_TPS_REF, BALANCED_LATENCY_REF_MS - 1.0, true, 0.0);
         assert!(reference.abs() < 1e-3, "got {reference}");
+    }
+
+    #[test]
+    fn balanced_prefers_decode_once_latency_is_rescaled() {
+        // CPU-scale pair: the fast config has a 3 s TTFT, the slow one 500 ms.
+        // Under the old 1000/1000 refs the latency half won by ~6x; with the
+        // machine-typical refs the throughput half wins, which is the point of
+        // the rescale (#11).
+        let fast = Objective::Balanced.score(100.0, 3_000.0, true, 0.0);
+        let slow = Objective::Balanced.score(20.0, 500.0, true, 0.0);
+        assert!(fast > slow, "fast {fast} should beat slow {slow}");
+
+        // The old formula is reproduced by passing the old refs, so the test
+        // documents the flip rather than asserting a magic constant.
+        let old =
+            |tps: f64, ttft: f64| 0.5 * (tps / 1_000.0) - 0.5 * ((ttft + 1_000.0 / tps) / 1_000.0);
+        assert!(old(20.0, 500.0) > old(100.0, 3_000.0), "old order");
     }
 
     #[test]
@@ -244,9 +274,9 @@ mod tests {
         // latency, the small-context config is the quickest, and the middle
         // config is the balanced optimum.
         let grid = [
-            ("fast", 200.0_f64, 200.0_f64),
-            ("middle", 140.0, 100.0),
-            ("quick", 50.0, 10.0),
+            ("fast", 100.0_f64, 3_000.0_f64),
+            ("middle", 90.0, 800.0),
+            ("quick", 20.0, 300.0),
         ];
 
         let winner = |objective: Objective| {

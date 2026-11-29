@@ -37,9 +37,12 @@ pub use objective::{ram_penalty, stars, tpot_ms_from_tps, Objective};
 pub use report::TuneReport;
 pub use sweep::{
     calibrate_ranked, expand_grid, gpu_configs, prune, rank_by_estimate, select_configs, Device,
-    GpuTarget, PruneReason, RankedConfig, TuneModel,
+    GpuTarget, PruneReason, RankedConfig, ThreadShape, TuneModel, E_CORE_WEIGHT,
 };
-pub use verify::{e2e_config_for, rerank_with_e2e, run_verify_topk, VerifyOutcome};
+pub use verify::{
+    e2e_config_for, e2e_config_for_with_device, rerank_with_e2e, run_verify_topk,
+    run_verify_topk_with_gpu, VerifyGpu, VerifyOutcome,
+};
 
 /// Schema stamped on every [`TuneReport`] so consumers can tell this M4
 /// document from anything older.

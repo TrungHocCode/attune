@@ -174,6 +174,14 @@ impl Proxy {
         &self.local_addr
     }
 
+    /// Point-in-time copy of the proxy's measured request metrics.
+    ///
+    /// `Running` uses this at chat/serve end to persist the measured numbers
+    /// (#12); clients read the same shape at `GET /v1/metrics`.
+    pub fn metrics_snapshot(&self) -> crate::metrics::Snapshot {
+        self.state.snapshot()
+    }
+
     /// Wake a blocking [`Proxy::run`] loop.
     pub fn unblock(&self) {
         self.server.unblock();

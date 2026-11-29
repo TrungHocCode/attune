@@ -151,6 +151,9 @@ pub fn run(
     loop {
         match receiver.recv_timeout(Duration::from_millis(200)) {
             Ok(result) => {
+                if let Some(measurement) = record_measurement(&running) {
+                    println!("[attune] {}", measurement.summary());
+                }
                 let stopped = running.stop();
                 let _ = chat_thread.join();
                 stopped?;
@@ -158,6 +161,9 @@ pub fn run(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if running.shutdown_requested() {
+                    if let Some(measurement) = record_measurement(&running) {
+                        println!("[attune] {}", measurement.summary());
+                    }
                     let _ = running.stop();
                     return Ok(());
                 }
@@ -300,6 +306,18 @@ fn machine_gpu_fingerprint(preferred: Option<&str>) -> Option<String> {
         &device.name,
         vram,
     ))))
+}
+
+/// Persist the chat measurement; a write failure only warns so a successful
+/// chat never turns into an error on exit (#12).
+fn record_measurement(running: &serve::Running) -> Option<attune_serve::Measurement> {
+    match running.record_measurement("chat") {
+        Ok(measurement) => measurement,
+        Err(error) => {
+            eprintln!("[attune] warning: {error}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

@@ -68,6 +68,23 @@ pub fn e2e_config_for(
     prompt_tokens: usize,
     gen_tokens: u32,
 ) -> E2eConfig {
+    e2e_config_for_with_device(config, model_path, prompt_tokens, gen_tokens, None)
+}
+
+/// Same as [`e2e_config_for`], but resolves the GPU knobs for a GPU config.
+///
+/// A CPU config always emits the portable CPU argv (no `-ngl`, no `-dev`); a
+/// GPU config gets its exact layer count and the device id llama.cpp should
+/// use. `device` is `None` for CPU configs and for a GPU run where the caller
+/// could not resolve an id (llama.cpp then picks its default adapter).
+pub fn e2e_config_for_with_device(
+    config: &TuneConfig,
+    model_path: &Path,
+    prompt_tokens: usize,
+    gen_tokens: u32,
+    device: Option<&str>,
+) -> E2eConfig {
+    let gpu = config.n_gpu_layers > 0;
     E2eConfig {
         model: model_path.to_path_buf(),
         prompt_tokens,
@@ -79,8 +96,12 @@ pub fn e2e_config_for(
         cache_type_k: Some(config.cache_type_k.clone()),
         cache_type_v: Some(config.cache_type_v.clone()),
         flash_attn: config.flash_attn,
-        n_gpu_layers: None,
-        device: None,
+        n_gpu_layers: gpu.then_some(config.n_gpu_layers),
+        device: if gpu {
+            device.map(str::to_string)
+        } else {
+            None
+        },
     }
 }
 
@@ -135,23 +156,40 @@ pub fn rerank_with_e2e(
 
 /// Pick the configs [`run_verify_topk`] measures, best first.
 ///
-/// Only CPU configs are eligible: verification spawns the CPU `llama-cli`
-/// build, so a GPU config would be measured with the wrong backend. GPU
-/// candidates keep their estimate and are reported as skipped by the caller.
+/// CPU configs are eligible when a CPU `llama-cli` is available; GPU configs
+/// are eligible only when the caller supplied a GPU build (`include_gpu`),
+/// because the CPU build cannot run `-ngl`. GPU candidates are taken first in
+/// rank order (they usually dominate a GPU ranking), then CPU candidates.
 ///
-/// The roofline has no thread term, so whole blocks of the grid tie and grid
-/// order (threads outer) would hand every slot to one thread count. Configs
-/// tied with the best score are therefore taken round-robin over distinct
-/// `n_threads` (first of each thread count, then second, ...); the rest
-/// follow in rank order. An untied ranking selects exactly its top `top_k`.
-fn select_verify_candidates(ranked: &[RankedConfig], top_k: usize) -> Vec<&RankedConfig> {
+/// The roofline's thread term is an approximation, and whole blocks of the
+/// grid can still tie, so tied CPU configs are taken round-robin over distinct
+/// `n_threads` (first of each thread count, then second, ...); the rest follow
+/// in rank order. An untied ranking selects exactly its top `top_k`.
+fn select_verify_candidates(
+    ranked: &[RankedConfig],
+    top_k: usize,
+    include_gpu: bool,
+) -> Vec<&RankedConfig> {
     let cpu: Vec<&RankedConfig> = ranked
         .iter()
         .filter(|entry| entry.device == Device::Cpu)
         .collect();
+    let mut selected: Vec<&RankedConfig> = Vec::new();
+    if include_gpu {
+        selected.extend(
+            ranked
+                .iter()
+                .filter(|entry| entry.device == Device::Gpu)
+                .take(top_k),
+        );
+    }
+    let remaining = top_k.saturating_sub(selected.len());
     let Some(best) = cpu.first() else {
-        return Vec::new();
+        return selected;
     };
+    if remaining == 0 {
+        return selected;
+    }
     let tolerance = best.score.abs() * TIE_REL_EPS;
     let tied = cpu
         .iter()
@@ -168,25 +206,41 @@ fn select_verify_candidates(ranked: &[RankedConfig], top_k: usize) -> Vec<&Ranke
             .count()
     });
 
-    tied_order
-        .into_iter()
-        .chain(tied..cpu.len())
-        .take(top_k)
-        .map(|index| cpu[index])
-        .collect()
+    selected.extend(
+        tied_order
+            .into_iter()
+            .chain(tied..cpu.len())
+            .take(remaining)
+            .map(|index| cpu[index]),
+    );
+    selected
+}
+
+/// A GPU llama.cpp build and device id used to verify GPU configs.
+#[derive(Debug, Clone, Copy)]
+pub struct VerifyGpu<'a> {
+    /// Path to a GPU `llama-cli` (a build that ships `ggml-vulkan`/`ggml-cuda`).
+    pub cli: &'a Path,
+    /// `-dev` id to pin (`Vulkan1`, `CUDA0`); `None` lets llama.cpp choose.
+    pub device: Option<&'a str>,
 }
 
 /// Run the best `top_k` configs through a real llama.cpp e2e and fold the
 /// measurements back into the ranking.
 ///
 /// Configs tied on estimate are spread across thread counts first (see
-/// [`select_verify_candidates`]).
+/// [`select_verify_candidates`]). CPU configs use the CPU `llama-cli`; GPU
+/// configs use the GPU build supplied in `gpu` and keep their `-ngl`/`-dev`
+/// knobs. When no GPU build is supplied, GPU configs keep their estimate and
+/// a warning says so.
 ///
 /// Setup failures (unreadable model, no `llama-cli`, unparseable version) are
-/// returned as [`TuneError`] before a single model load starts. Individual run
-/// failures after setup are warnings: the affected config keeps its estimate
-/// score and the sweep continues. `ctx_size` overrides each config's `n_ctx`
-/// when supplied (the CLI's `--ctx`, mirroring `attune bench --model`).
+/// returned as [`TuneError`] before a single model load starts. A GPU setup
+/// failure is different: it only warns and drops the GPU candidates, so a
+/// broken GPU build never turns a CPU-verifiable tune into a failure. An
+/// individual run failure after setup is also a warning: the affected config
+/// keeps its estimate score and the sweep continues. `ctx_size` overrides each
+/// config's `n_ctx` when supplied (the CLI's `--ctx`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_verify_topk(
     ranked: &[RankedConfig],
@@ -197,6 +251,32 @@ pub fn run_verify_topk(
     prompt_tokens: usize,
     gen_tokens: u32,
     ctx_size: Option<u32>,
+) -> Result<VerifyOutcome, TuneError> {
+    run_verify_topk_with_gpu(
+        ranked,
+        objective,
+        top_k,
+        model_path,
+        llama_cli,
+        prompt_tokens,
+        gen_tokens,
+        ctx_size,
+        None,
+    )
+}
+
+/// [`run_verify_topk`] with an optional GPU backend for GPU candidates (#10).
+#[allow(clippy::too_many_arguments)]
+pub fn run_verify_topk_with_gpu(
+    ranked: &[RankedConfig],
+    objective: Objective,
+    top_k: usize,
+    model_path: &Path,
+    llama_cli: Option<&str>,
+    prompt_tokens: usize,
+    gen_tokens: u32,
+    ctx_size: Option<u32>,
+    gpu: Option<VerifyGpu<'_>>,
 ) -> Result<VerifyOutcome, TuneError> {
     if top_k == 0 {
         return Err(TuneError::InvalidConfig("top_k must be > 0".to_string()));
@@ -218,13 +298,37 @@ pub fn run_verify_topk(
             model_path.display()
         )));
     }
-    let candidates = select_verify_candidates(ranked, top_k);
     let mut warnings = Vec::new();
-    if ranked.iter().any(|entry| entry.device == Device::Gpu) {
+    let has_gpu_configs = ranked.iter().any(|entry| entry.device == Device::Gpu);
+    if has_gpu_configs && gpu.is_none() {
         warnings.push("GPU configs are not verified yet".to_string());
     }
-    // Nothing measurable (all candidates are GPU configs): skip the binary
-    // setup entirely and keep the estimate ranking untouched.
+
+    let candidates = select_verify_candidates(ranked, top_k, gpu.is_some());
+    // A GPU build that cannot even report its version is treated like a failed
+    // run: warn, drop the GPU candidates, keep the estimate. Setup failures of
+    // the CPU build still fail the tune as before.
+    let gpu_usable = match gpu {
+        Some(gpu) if candidates.iter().any(|entry| entry.device == Device::Gpu) => {
+            match preflight(gpu.cli, model_path) {
+                Ok(_) => true,
+                Err(err) => {
+                    warnings.push(format!(
+                        "GPU verification unavailable ({}); keeping the GPU estimate",
+                        error_chain(&err)
+                    ));
+                    false
+                }
+            }
+        }
+        _ => gpu.is_some(),
+    };
+    let candidates: Vec<&RankedConfig> = candidates
+        .into_iter()
+        .filter(|entry| entry.device == Device::Cpu || gpu_usable)
+        .collect();
+    // Nothing measurable (all candidates are GPU configs and no GPU build was
+    // supplied): keep the estimate ranking untouched.
     if candidates.is_empty() {
         return Ok(VerifyOutcome {
             configs: ranked.to_vec(),
@@ -233,26 +337,48 @@ pub fn run_verify_topk(
         });
     }
 
-    let cli = resolve_llama_cli(llama_cli).map_err(|err| TuneError::Verify(error_chain(&err)))?;
-    preflight(&cli, model_path).map_err(map_preflight)?;
+    let needs_cpu = candidates.iter().any(|entry| entry.device == Device::Cpu);
+    let cpu_cli = if needs_cpu {
+        let cli =
+            resolve_llama_cli(llama_cli).map_err(|err| TuneError::Verify(error_chain(&err)))?;
+        preflight(&cli, model_path).map_err(map_preflight)?;
+        Some(cli)
+    } else {
+        None
+    };
 
-    let engine_version = cli.display().to_string();
     let mut measured = Vec::with_capacity(candidates.len());
 
     for entry in candidates {
-        let mut config = e2e_config_for(&entry.config, model_path, prompt_tokens, gen_tokens);
+        let is_gpu = entry.device == Device::Gpu;
+        let (cli, device): (&Path, Option<&str>) = match (is_gpu, &gpu) {
+            (true, Some(gpu)) => (gpu.cli, gpu.device),
+            (false, _) => match cpu_cli.as_deref() {
+                Some(cli) => (cli, None),
+                None => continue,
+            },
+            (true, None) => continue,
+        };
+        let mut config = e2e_config_for_with_device(
+            &entry.config,
+            model_path,
+            prompt_tokens,
+            gen_tokens,
+            device,
+        );
         if let Some(ctx) = ctx_size {
             config.ctx_size = ctx;
         }
 
-        match run_e2e(&cli, &config) {
+        match run_e2e(cli, &config) {
             Ok(result) if result.is_complete() => {
                 measured.push((entry.config.clone(), result));
             }
             Ok(result) => warnings.push(format!(
-                "e2e verification of {} with `{engine_version}` produced no decode timing \
+                "e2e verification of {} with `{}` produced no decode timing \
                  ({} prompt / {} gen tokens); keeping the estimate",
                 config_label(&entry.config),
+                cli.display(),
                 result.prompt_tokens,
                 result.eval_tokens,
             )),
@@ -384,6 +510,35 @@ mod tests {
     }
 
     #[test]
+    fn e2e_config_for_maps_gpu_layers_and_device() {
+        let config = TuneConfig {
+            n_gpu_layers: 37,
+            ..TuneConfig::new(Quant::Q4_K_M, 2_048, 8, 512, Quant::Fp16)
+        };
+        let mapped = e2e_config_for_with_device(
+            &config,
+            Path::new("/models/tiny.gguf"),
+            64,
+            16,
+            Some("Vulkan1"),
+        );
+        assert_eq!(mapped.n_gpu_layers, Some(37));
+        assert_eq!(mapped.device.as_deref(), Some("Vulkan1"));
+        assert!(attune_bench::e2e::build_e2e_args(&mapped)
+            .join(" ")
+            .contains("-ngl 37"));
+
+        // A CPU config ignores a device hint and never emits `-ngl`.
+        let cpu = TuneConfig::new(Quant::Q4_K_M, 2_048, 4, 512, Quant::Fp16);
+        let mapped = e2e_config_for_with_device(&cpu, Path::new("/m.gguf"), 8, 4, Some("Vulkan1"));
+        assert_eq!(mapped.n_gpu_layers, None);
+        assert_eq!(mapped.device, None);
+        assert!(!attune_bench::e2e::build_e2e_args(&mapped)
+            .join(" ")
+            .contains("-ngl"));
+    }
+
+    #[test]
     fn configs_differing_only_in_batch_or_kv_run_different_argv() {
         let base = TuneConfig::new(Quant::Q4_K_M, 2_048, 4, 128, Quant::Fp16);
         let other_batch = TuneConfig::new(Quant::Q4_K_M, 2_048, 4, 512, Quant::Fp16);
@@ -474,7 +629,7 @@ mod tests {
         assert_eq!(tied.len(), 8);
 
         let threads = |top_k| {
-            select_verify_candidates(&tied, top_k)
+            select_verify_candidates(&tied, top_k, false)
                 .iter()
                 .map(|entry| entry.config.n_threads)
                 .collect::<Vec<_>>()
@@ -484,7 +639,7 @@ mod tests {
         assert_eq!(threads(20).len(), 8);
 
         // Within one thread count the estimate order is kept.
-        let picked = select_verify_candidates(&tied, 4);
+        let picked = select_verify_candidates(&tied, 4, false);
         assert_eq!(picked[0].config, tied[0].config);
         assert_eq!(picked[1].config, tied[4].config);
         assert_eq!(picked[2].config, tied[1].config);
@@ -497,14 +652,20 @@ mod tests {
             n_gpu_layers: 18,
             ..cpu_config.clone()
         };
-        let mut gpu = ranked(gpu_config, 1_000.0, 10.0, 1_000.0);
+        let mut gpu = ranked(gpu_config.clone(), 1_000.0, 10.0, 1_000.0);
         gpu.device = Device::Gpu;
         let cpu = ranked(cpu_config.clone(), 300.0, 100.0, 300.0);
         let list = [gpu, cpu];
 
-        let picked = select_verify_candidates(&list, 2);
+        let picked = select_verify_candidates(&list, 2, false);
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].config, cpu_config);
+
+        // With a GPU backend the GPU candidate is eligible, and its top rank
+        // wins the single slot.
+        let picked = select_verify_candidates(&list, 1, true);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].config, gpu_config);
     }
 
     #[test]
@@ -525,11 +686,11 @@ mod tests {
             ranked(configs[1].clone(), 280.0, 100.0, 280.0),
         ];
 
-        let picked = select_verify_candidates(&ranked_list, 2);
+        let picked = select_verify_candidates(&ranked_list, 2, false);
         assert_eq!(picked.len(), 2);
         assert_eq!(picked[0].config, ranked_list[0].config);
         assert_eq!(picked[1].config, ranked_list[1].config);
-        assert!(select_verify_candidates(&[], 2).is_empty());
+        assert!(select_verify_candidates(&[], 2, true).is_empty());
     }
 
     #[test]

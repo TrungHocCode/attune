@@ -60,6 +60,11 @@ pub struct Profile {
     pub sampling_defaults: SamplingDefaults,
     /// Predicted performance this profile was ranked on.
     pub expected_performance: ExpectedPerformance,
+    /// Real numbers the proxy measured while serving this profile (#12). Added
+    /// after v3 without a version bump: old documents parse with `None` and
+    /// new documents only write the key once a reply has been measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_performance: Option<MeasuredPerformance>,
     /// Degraded modes to try when validation fails.
     pub fallbacks: Fallbacks,
     /// Optional draft model for speculative decoding (M6). Omitted from JSON
@@ -81,6 +86,7 @@ impl Default for Profile {
             compute_config: ComputeConfig::default(),
             sampling_defaults: SamplingDefaults::default(),
             expected_performance: ExpectedPerformance::default(),
+            measured_performance: None,
             fallbacks: Fallbacks::default(),
             draft_model: None,
         }
@@ -333,6 +339,43 @@ impl Default for ExpectedPerformance {
     }
 }
 
+/// Real serving numbers measured at the proxy (#12).
+///
+/// `attune run`/`serve` fills this after the first chat/serve session from the
+/// proxy's metrics snapshot — the same TTFT/TPOT/tok/s windows a client reads
+/// at `GET /v1/metrics`. It is a *measurement*, not a prediction: correction
+/// heuristics and re-ranking come later, so this block is only persisted and
+/// displayed for now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeasuredPerformance {
+    /// Mean decode throughput in tokens/second.
+    pub tok_s: f64,
+    /// Mean time-to-first-token in milliseconds.
+    pub ttft_ms: f64,
+    /// Mean time per output token in milliseconds.
+    pub tpot_ms: f64,
+    /// Number of completed requests the means cover.
+    pub samples: u64,
+    /// Where it was measured: `chat` (`attune run`) or `serve`.
+    pub source: String,
+    /// Recording time as a Unix epoch second.
+    pub measured_at: u64,
+}
+
+impl Default for MeasuredPerformance {
+    fn default() -> Self {
+        Self {
+            tok_s: 0.0,
+            ttft_ms: 0.0,
+            tpot_ms: 0.0,
+            samples: 0,
+            source: String::new(),
+            measured_at: 0,
+        }
+    }
+}
+
 /// Degraded modes to try when validation warns.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -479,6 +522,47 @@ mod tests {
         assert!(
             (back.expected_performance.tok_s - profile.expected_performance.tok_s).abs() < 1e-9
         );
+    }
+
+    #[test]
+    fn an_absent_measurement_is_omitted_and_an_old_document_parses_without_one() {
+        let profile = sample();
+        let json = profile.to_json_string().expect("serialize profile");
+        assert!(
+            !json.contains("\"measured_performance\""),
+            "unmeasured profiles must omit the block: {json}"
+        );
+
+        let old = r#"{
+            "profile_version": 3,
+            "name": "v3-no-measurement",
+            "model": { "path": "models/tiny.gguf" }
+        }"#;
+        let parsed = Profile::from_json_str(old).expect("old profile parses");
+        assert!(parsed.measured_performance.is_none());
+    }
+
+    #[test]
+    fn a_measured_block_roundtrips_without_touching_the_prediction() {
+        let mut profile = sample();
+        profile.measured_performance = Some(MeasuredPerformance {
+            tok_s: 48.7,
+            ttft_ms: 312.5,
+            tpot_ms: 20.5,
+            samples: 7,
+            source: "chat".to_string(),
+            measured_at: 1_800_000_000,
+        });
+        let json = profile.to_json_string().expect("serialize profile");
+        assert!(json.contains("\"measured_performance\""));
+        let back = Profile::from_json_str(&json).expect("parse profile");
+        let measured = back.measured_performance.expect("measured block");
+        assert!((measured.tok_s - 48.7).abs() < 1e-9);
+        assert_eq!(measured.samples, 7);
+        assert_eq!(measured.source, "chat");
+        assert_eq!(measured.measured_at, 1_800_000_000);
+        // The prediction is unchanged: the measurement is additive.
+        assert!((back.expected_performance.tok_s - 250.0).abs() < 1e-9);
     }
 
     #[test]
