@@ -346,8 +346,10 @@ ctx 4096, vs `llama-bench -p 512 -n 128 -r 3`, default threads):
 | Qwen3 8B Q4_K_M | 6.57 | 6.73 | -2.4% | 12730 ms | 11539 ms | +10.3% |
 
 Decode target (< 25%) met. Tiny models' first reply is overhead-dominated and
-under-predicted (0.6B -53%); known limit. MoE models (e.g. Qwen3-30B-A3B) are
-estimated as dense and therefore never picked; MoE is V2 scope.
+under-predicted (0.6B -53%); known limit. MoE models are now sized from their
+routed experts: Qwen3-30B-A3B (30.53B total, 3.35B active) streams the same
+~2 GB per token as a 3B model, while its RAM/VRAM footprint still counts all 128
+experts. KV cache sizing is unchanged — attention is dense on every MoE layer.
 
 **Zero manual downloads:** empty `ATTUNE_HOME`, llama.cpp removed from PATH,
 release binary: `setup --yes` +5.6 s, `tune` (recommend) +11.6 s, `tune --model

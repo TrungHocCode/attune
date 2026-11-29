@@ -12,6 +12,8 @@
 //! - `<arch>.attention.head_count_kv`, falling back to
 //!   `<arch>.attention.head_count` when the KV variant is absent (the
 //!   documented MHA fallback: without GQA every head is a KV head),
+//! - `<arch>.expert_count` / `<arch>.expert_used_count` and
+//!   `<arch>.expert_feed_forward_length` for mixture-of-experts stacks,
 //! - `general.parameter_count` (optional; `0` when the writer did not store
 //!   it — this module deliberately does not stat the file size).
 //!
@@ -32,7 +34,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 
 use super::catalog::{ModelEntry, MODEL_CATALOG};
-use super::{Arch, KvLayerMix};
+use super::{moe_active_params, Arch, KvLayerMix, MoeSpec};
 use crate::EstimateError;
 
 /// Hard cap on how many header bytes [`probe_gguf`] reads.
@@ -100,6 +102,37 @@ pub struct GgufFacts {
     pub param_estimate: u64,
     /// Hybrid layer mix derived from the header; `None` means dense/unknown.
     pub kv_layers: Option<KvLayerMix>,
+    /// `<arch>.expert_count` (routed experts per layer); 0 when the header
+    /// does not describe a mixture of experts.
+    pub expert_count: u32,
+    /// `<arch>.expert_used_count` (experts the router reads per token); 0
+    /// when absent.
+    pub expert_used_count: u32,
+    /// `<arch>.expert_feed_forward_length` (one expert's FFN width); 0 when
+    /// absent.
+    pub expert_ff: u32,
+}
+
+impl GgufFacts {
+    /// Routing shape when the header describes a mixture of experts.
+    pub fn moe(&self) -> Option<MoeSpec> {
+        (self.expert_count > 0 && self.expert_used_count > 0).then_some(MoeSpec {
+            experts: self.expert_count,
+            experts_used: self.expert_used_count,
+        })
+    }
+
+    /// Active (routed-expert) parameter count, when the header carries every
+    /// value [`moe_active_params`] needs. `None` keeps the total count.
+    pub fn active_params(&self) -> Option<u64> {
+        moe_active_params(
+            self.param_estimate,
+            self.moe()?,
+            self.block_count,
+            self.embedding_length,
+            self.expert_ff,
+        )
+    }
 }
 
 /// A probed file plus the catalog cross-check and the KV shape it implies.
@@ -134,6 +167,14 @@ impl GgufProbe {
         } else {
             self.catalog.map(|entry| entry.params)
         }
+    }
+
+    /// Active parameter count for a sparse MoE file, from its own expert keys.
+    ///
+    /// The built-in registry this probe cross-checks against only lists dense
+    /// models, so there is nothing to fall back to; `None` keeps the total.
+    pub fn active_params(&self) -> Option<u64> {
+        self.facts.active_params()
     }
 }
 
@@ -257,13 +298,37 @@ fn parse_header(path: &Path) -> Result<ParsedHeader, EstimateError> {
 /// Parse the GGUF prefix held in `data`.
 /// Params, KV shape and context from the first bytes of a GGUF file (a
 /// range download; the catalog generator never fetches whole models).
+///
+/// Kept as a tuple for the existing callers; [`probe_gguf_prefix`] also
+/// returns the active parameter count a sparse MoE header implies.
 pub fn probe_gguf_bytes(data: &[u8]) -> Result<(u64, Option<Arch>, Option<u32>), EstimateError> {
+    let prefix = probe_gguf_prefix(data)?;
+    Ok((prefix.params, prefix.arch, prefix.ctx))
+}
+
+/// Every fact the catalog generator reads from a header prefix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GgufPrefix {
+    /// `general.parameter_count`, or the summed tensor table when absent.
+    pub params: u64,
+    /// KV shape implied by the header.
+    pub arch: Option<Arch>,
+    /// `context_length`.
+    pub ctx: Option<u32>,
+    /// Active (routed-expert) parameter count for a sparse MoE header, else
+    /// `None` (dense, or the header lacks a needed expert key).
+    pub active_params: Option<u64>,
+}
+
+/// Parse a header prefix into [`GgufPrefix`].
+pub fn probe_gguf_prefix(data: &[u8]) -> Result<GgufPrefix, EstimateError> {
     let parsed = parse_metadata(data, true).or_else(|_| parse_metadata(data, false))?;
-    Ok((
-        parsed.facts.param_estimate,
-        parsed.arch(),
-        parsed.facts.context_length,
-    ))
+    Ok(GgufPrefix {
+        params: parsed.facts.param_estimate,
+        arch: parsed.arch(),
+        ctx: parsed.facts.context_length,
+        active_params: parsed.facts.active_params(),
+    })
 }
 
 fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, EstimateError> {
@@ -392,6 +457,13 @@ fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, Esti
     let head_count = narrow("attention.head_count", lookup("attention.head_count"))?;
     let head_count_kv = narrow("attention.head_count_kv", lookup("attention.head_count_kv"))?;
     let key_length = narrow("attention.key_length", lookup("attention.key_length"))?;
+    let expert_count = narrow("expert_count", lookup("expert_count"))?.unwrap_or(0);
+    let expert_used_count = narrow("expert_used_count", lookup("expert_used_count"))?.unwrap_or(0);
+    let expert_ff = narrow(
+        "expert_feed_forward_length",
+        lookup("expert_feed_forward_length"),
+    )?
+    .unwrap_or(0);
 
     // The per-layer array wins over the scalar: LFM2 sets 0 for convolution
     // layers and the same KV-head count for attention layers.
@@ -446,6 +518,9 @@ fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, Esti
             context_length,
             param_estimate,
             kv_layers,
+            expert_count,
+            expert_used_count,
+            expert_ff,
         },
         head_count: head_count.unwrap_or(0),
         key_length,
@@ -517,6 +592,9 @@ fn is_integer_fact(key: &str) -> bool {
         || key.ends_with(".attention.key_length")
         || key.ends_with(".attention.sliding_window")
         || key.ends_with(".attention.sliding_window_pattern")
+        || key.ends_with(".expert_count")
+        || key.ends_with(".expert_used_count")
+        || key.ends_with(".expert_feed_forward_length")
 }
 
 /// Infer the catalog entry named in a GGUF file stem.
@@ -1122,6 +1200,84 @@ mod tests {
             })
         );
         cleanup(&path);
+    }
+
+    #[test]
+    fn moe_header_yields_the_active_expert_count() {
+        // Copied from the published Qwen3-30B-A3B-Q4_K_M.gguf metadata
+        // pointer (2026-11-29): architecture `qwen3moe`, 48 blocks, hidden
+        // 2048, 128 experts read 8 at a time, 768-wide expert FFN.
+        let mut file = FakeGguf::new(3, 12);
+        file.string("general.architecture", "qwen3moe");
+        file.u32("qwen3moe.block_count", 48);
+        file.u32("qwen3moe.embedding_length", 2048);
+        file.u32("qwen3moe.attention.head_count", 32);
+        file.u32("qwen3moe.attention.head_count_kv", 4);
+        file.u32("qwen3moe.attention.key_length", 128);
+        file.u32("qwen3moe.expert_count", 128);
+        file.u32("qwen3moe.expert_used_count", 8);
+        file.u32("qwen3moe.expert_feed_forward_length", 768);
+        file.u64("general.parameter_count", 30_532_122_624);
+
+        let path = write_temp("moe", "qwen3-30b-a3b-q4km.gguf", file.bytes());
+        let facts = probe_gguf(&path).expect("MoE header");
+        assert_eq!(
+            facts.moe(),
+            Some(MoeSpec {
+                experts: 128,
+                experts_used: 8,
+            })
+        );
+        assert_eq!(facts.param_estimate, 30_532_122_624);
+        assert_eq!(facts.active_params(), Some(3_353_032_704));
+
+        let probe = probe_gguf_file(&path).expect("probe");
+        assert_eq!(probe.active_params(), Some(3_353_032_704));
+        // Attention stays dense: the KV shape is a normal 48-layer one.
+        assert_eq!(
+            probe
+                .arch
+                .map(|arch| (arch.n_layer, arch.n_kv_heads, arch.head_dim)),
+            Some((48, 4, 128))
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn dense_headers_have_no_active_count() {
+        let mut file = FakeGguf::new(3, 4);
+        file.string("general.architecture", "llama");
+        file.u32("llama.block_count", 32);
+        file.u32("llama.embedding_length", 4096);
+        file.u64("general.parameter_count", 8_030_000_000);
+        let path = write_temp("dense", "dense.gguf", file.bytes());
+        let probe = probe_gguf_file(&path).expect("dense header");
+        assert_eq!(probe.facts.moe(), None);
+        assert_eq!(probe.facts.active_params(), None);
+        assert_eq!(probe.active_params(), None);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn probe_prefix_returns_the_active_count_for_the_generator() {
+        let mut file = FakeGguf::new(3, 9);
+        file.string("general.architecture", "qwen3moe");
+        file.u32("qwen3moe.block_count", 48);
+        file.u32("qwen3moe.embedding_length", 2048);
+        file.u32("qwen3moe.attention.head_count", 32);
+        file.u32("qwen3moe.attention.head_count_kv", 4);
+        file.u32("qwen3moe.expert_count", 128);
+        file.u32("qwen3moe.expert_used_count", 8);
+        file.u32("qwen3moe.expert_feed_forward_length", 768);
+        file.u64("general.parameter_count", 30_532_122_624);
+
+        let prefix = probe_gguf_prefix(file.bytes()).expect("prefix");
+        assert_eq!(prefix.params, 30_532_122_624);
+        assert_eq!(prefix.active_params, Some(3_353_032_704));
+        assert_eq!(
+            probe_gguf_bytes(file.bytes()).expect("legacy tuple"),
+            (30_532_122_624, prefix.arch, None)
+        );
     }
 
     #[test]

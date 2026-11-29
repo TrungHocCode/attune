@@ -68,6 +68,12 @@ pub struct FetchedConfig {
     /// keeps older cache entries readable.
     #[serde(default)]
     pub kv_layers: Option<KvLayerMix>,
+    /// Active (routed-expert) parameter count for a sparse mixture of experts,
+    /// derived from `num_experts` / `num_experts_per_tok` /
+    /// `moe_intermediate_size`. `None` for dense configs, so old cache entries
+    /// and every dense model behave exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_params: Option<u64>,
 }
 
 impl FetchedConfig {
@@ -124,6 +130,9 @@ pub struct ResolvedHfModel {
     /// `None` when the config omits it. The CLI uses this only when `--ctx`
     /// was not passed.
     pub ctx_default: Option<u32>,
+    /// Active (routed-expert) parameter count for a sparse MoE model; `None`
+    /// for dense models.
+    pub active_params: Option<u64>,
     /// Which source supplied the facts.
     pub source: ConfigSource,
     /// Notices to attach to every report (`offline, using …`, cache failures).
@@ -163,6 +172,12 @@ pub fn fetch_config(hf_id: &str) -> Result<String, EstimateError> {
 /// not tied). This is an estimate — it intentionally ignores biases that only
 /// some architectures have — and lands within ~1% of the published card for
 /// the tested Llama/Qwen families.
+///
+/// A sparse mixture of experts replaces the dense MLP with
+/// `num_experts × moe_intermediate_size` and adds the router gate plus any
+/// shared experts. `params` keeps that full footprint (all experts must be
+/// resident in RAM/VRAM); `active_params` counts what one token actually
+/// reads. A config without expert fields is computed exactly as before.
 ///
 /// `num_key_value_heads` is optional (MHA falls back to
 /// `num_attention_heads`). `head_dim` is preferred when the config publishes
@@ -228,10 +243,24 @@ pub fn parse_config_json(text: &str) -> Result<FetchedConfig, EstimateError> {
     let vocab = u128::from(vocab_size);
 
     let attention = hidden * heads * dim + 2 * hidden * kv_heads * dim + hidden * hidden;
-    let mlp = 3 * hidden * intermediate;
+    let dense_mlp = 3 * hidden * intermediate;
     let norm = 2 * hidden;
     let embeddings = vocab * hidden;
-    let mut params = (attention + mlp + norm) * layers + embeddings + hidden;
+
+    // Sparse mixture of experts: every layer holds all routed experts (that is
+    // the footprint), but a token only reads the top-k (that is the active
+    // count). Dense layers keep their ordinary MLP.
+    let moe = raw.moe_layers(intermediate_size);
+    let (sparse_layers, expert_total, expert_active) = moe.map_or((0, 0, 0), |moe| {
+        (moe.layers, moe.total_mlp(hidden), moe.active_mlp(hidden))
+    });
+    let dense_layers = layers - sparse_layers;
+
+    let mut params = (attention + norm) * layers
+        + dense_mlp * dense_layers
+        + expert_total * sparse_layers
+        + embeddings
+        + hidden;
     if !raw.tie_word_embeddings.unwrap_or(false) {
         params += embeddings;
     }
@@ -239,6 +268,14 @@ pub fn parse_config_json(text: &str) -> Result<FetchedConfig, EstimateError> {
     let params = u64::try_from(params).map_err(|_| {
         EstimateError::InvalidConfig("derived parameter count does not fit in u64".to_string())
     })?;
+
+    // Only the unrouted experts are skipped; attention, norms, the router,
+    // shared experts and embeddings are always read.
+    let inactive = (expert_total - expert_active) * sparse_layers;
+    let active_params = (params as u128)
+        .checked_sub(inactive)
+        .and_then(|active| u64::try_from(active).ok())
+        .filter(|&active| active > 0 && active < params);
 
     let kv_layers = kv_layers_from_config(&raw);
 
@@ -249,7 +286,81 @@ pub fn parse_config_json(text: &str) -> Result<FetchedConfig, EstimateError> {
         head_dim,
         ctx_default: raw.max_position_embeddings.unwrap_or(0),
         kv_layers,
+        active_params,
     })
+}
+
+/// Per-layer routing plan for a sparse mixture of experts.
+#[derive(Debug, Clone, Copy)]
+struct MoeLayers {
+    /// Layers that route to experts; the rest keep the dense MLP.
+    layers: u128,
+    experts: u128,
+    used: u128,
+    /// One expert's feed-forward width.
+    ff: u128,
+    /// Shared experts' combined width (always active).
+    shared_ff: u128,
+}
+
+impl MoeLayers {
+    /// All routed experts plus the router gate and shared experts.
+    fn total_mlp(self, hidden: u128) -> u128 {
+        3 * hidden * (self.experts * self.ff + self.shared_ff) + hidden * self.experts
+    }
+
+    /// The routed subset a token sees, plus router gate and shared experts.
+    fn active_mlp(self, hidden: u128) -> u128 {
+        3 * hidden * (self.used * self.ff + self.shared_ff) + hidden * self.experts
+    }
+}
+
+impl RawConfig {
+    /// The routing plan when this config describes a sparse MoE stack.
+    ///
+    /// Returns `None` for dense configs and for a "MoE" that activates every
+    /// expert: those are dense per token and must keep the exact dense maths.
+    fn moe_layers(&self, intermediate_size: u32) -> Option<MoeLayers> {
+        let experts = u128::from(self.num_experts?);
+        let used = u128::from(self.num_experts_per_tok?);
+        if experts <= 1 || used == 0 || used > experts {
+            return None;
+        }
+        // Mixtral publishes no `moe_intermediate_size`: there the expert FFN
+        // *is* `intermediate_size`.
+        let ff = u128::from(
+            self.moe_intermediate_size
+                .filter(|&ff| ff > 0)
+                .unwrap_or(intermediate_size),
+        );
+        if ff == 0 {
+            return None;
+        }
+        let dense_layers = self
+            .mlp_only_layers
+            .as_deref()
+            .map_or(0, |layers| layers.len());
+        let total = usize::try_from(self.num_hidden_layers).ok()?;
+        let sparse = total.checked_sub(dense_layers)?;
+        if sparse == 0 {
+            return None;
+        }
+        let shared_ff = match (
+            self.shared_expert_intermediate_size,
+            self.num_shared_experts,
+        ) {
+            (Some(shared), _) => u128::from(shared),
+            (None, Some(shared)) => u128::from(shared) * ff,
+            (None, None) => 0,
+        };
+        Some(MoeLayers {
+            layers: sparse as u128,
+            experts,
+            used,
+            ff,
+            shared_ff,
+        })
+    }
 }
 
 /// Recover the hybrid layer mix from the two shapes Hugging Face uses.
@@ -412,6 +523,8 @@ where
                     params: entry.params,
                     arch: entry.arch,
                     ctx_default: Some(entry.ctx_default),
+                    // The built-in registry only lists dense models.
+                    active_params: None,
                     source: ConfigSource::EmbeddedCatalog,
                     warnings: vec!["offline, using embedded catalog".to_string()],
                 });
@@ -439,6 +552,7 @@ fn resolved_from(
         params: config.params,
         arch: config.arch(),
         ctx_default: (config.ctx_default > 0).then_some(config.ctx_default),
+        active_params: config.active_params,
         source,
         warnings,
     }
@@ -539,6 +653,27 @@ struct RawConfig {
     /// LFM2 hybrid stacks: indices of the full-attention layers.
     #[serde(default)]
     full_attn_idxs: Option<Vec<u32>>,
+    /// Routed experts per layer. `num_local_experts` is Mixtral's spelling and
+    /// `n_routed_experts` is DeepSeek's.
+    #[serde(default, alias = "num_local_experts", alias = "n_routed_experts")]
+    num_experts: Option<u32>,
+    /// Experts the router reads per token.
+    #[serde(default)]
+    num_experts_per_tok: Option<u32>,
+    /// One routed expert's feed-forward width (Mixtral omits it and reuses
+    /// `intermediate_size`).
+    #[serde(default)]
+    moe_intermediate_size: Option<u32>,
+    /// DeepSeek-style always-on expert count, each `moe_intermediate_size` wide.
+    #[serde(default)]
+    num_shared_experts: Option<u32>,
+    /// Qwen3-Next-style shared expert width, which wins over
+    /// `num_shared_experts` when both are present.
+    #[serde(default)]
+    shared_expert_intermediate_size: Option<u32>,
+    /// Layer indices that keep a dense MLP inside an otherwise sparse stack.
+    #[serde(default)]
+    mlp_only_layers: Option<Vec<u32>>,
 }
 
 #[cfg(test)]
@@ -665,6 +800,7 @@ mod tests {
         }"#;
         let cached: CachedConfig = serde_json::from_str(old).expect("old cache entry");
         assert_eq!(cached.entry.kv_layers, None);
+        assert_eq!(cached.entry.active_params, None);
     }
 
     #[test]
@@ -718,6 +854,74 @@ mod tests {
         assert_eq!(config.head_dim, 128);
         assert_eq!(config.n_kv_heads, 8);
         assert_eq!(config.params, 566_682_624);
+    }
+
+    /// Trimmed from Qwen/Qwen3-30B-A3B config.json: 48 layers, 128 routed
+    /// experts read 8 at a time, 768-wide expert FFN.
+    const QWEN3_30B_A3B: &str = r#"{
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "head_dim": 128,
+        "hidden_size": 2048,
+        "intermediate_size": 6144,
+        "max_position_embeddings": 40960,
+        "mlp_only_layers": [],
+        "model_type": "qwen3_moe",
+        "moe_intermediate_size": 768,
+        "num_attention_heads": 32,
+        "num_experts": 128,
+        "num_experts_per_tok": 8,
+        "num_hidden_layers": 48,
+        "num_key_value_heads": 4,
+        "tie_word_embeddings": false,
+        "vocab_size": 151936
+    }"#;
+
+    #[test]
+    fn moe_config_splits_the_footprint_from_the_active_params() {
+        let config = parse_config_json(QWEN3_30B_A3B).expect("Qwen3-30B-A3B config");
+        // 48 layers × (attention 14_680_064 + norms 4_096 + 128 experts
+        // 604_241_920) + untied 2 × embedding 311_164_928 + final norm.
+        assert_eq!(config.params, 30_330_783_744);
+        // Same stack with 8 experts per token instead of 128.
+        assert_eq!(config.active_params, Some(3_151_693_824));
+        // Dense models stay exactly as they were.
+        assert_eq!(
+            parse_config_json(SMOLLM2_135M)
+                .expect("dense config")
+                .active_params,
+            None
+        );
+    }
+
+    #[test]
+    fn mixtral_local_experts_and_implicit_expert_width_are_understood() {
+        // Mixtral publishes `num_local_experts`, no `moe_intermediate_size`
+        // (the expert FFN is `intermediate_size`) and no shared experts.
+        let text = r#"{
+            "hidden_size": 4096,
+            "intermediate_size": 14336,
+            "num_attention_heads": 32,
+            "num_hidden_layers": 32,
+            "num_key_value_heads": 8,
+            "num_local_experts": 8,
+            "num_experts_per_tok": 2,
+            "vocab_size": 32000
+        }"#;
+        let config = parse_config_json(text).expect("Mixtral config");
+        let active = config.active_params.expect("sparse MoE");
+        assert!(active < config.params / 3, "{active} vs {}", config.params);
+        // Attention, norms, embeddings and the router stay active: the
+        // discount is exactly 6 of 8 experts per layer.
+        let skipped = 6 * 32 * 3 * 4096 * 14336;
+        assert_eq!(config.params - active, skipped);
+    }
+
+    #[test]
+    fn a_moe_that_activates_every_expert_stays_dense() {
+        let dense =
+            QWEN3_30B_A3B.replace("\"num_experts_per_tok\": 8", "\"num_experts_per_tok\": 128");
+        let config = parse_config_json(&dense).expect("config");
+        assert_eq!(config.active_params, None);
     }
 
     #[test]

@@ -407,6 +407,7 @@ mod tests {
                 device: "cpu".to_string(),
                 gpu_layers: None,
                 n_layers: None,
+                active_params: None,
             }
         }
 
@@ -463,6 +464,7 @@ mod tests {
             device: device.to_string(),
             gpu_layers,
             n_layers,
+            active_params: None,
         }
     }
 

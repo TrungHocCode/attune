@@ -27,12 +27,13 @@ use std::path::Path;
 use anyhow::{anyhow, Context, Result};
 use attune_bench::{run_quick, BandwidthReport, BenchReport};
 use attune_estimate::{
-    calibrate_with_bench, classify, compute_buffer_bytes, decode_ai, gpu_bandwidth_gbps,
-    kv_filled_tokens, max_gpu_layers, offload_layers, parse_bench_report, parse_quants,
-    predict_decode_tps_from_bytes, predict_prefill_ms, predict_split_decode_tps, ridge_ai,
-    spread_pct_from_stats, weight_bytes_for, ComputeBufferSource, Confidence, EstimateError,
-    EstimateInputs, EstimateReport, GgufProbe, GpuPlanInfo, HwInputs, MultiEstimateReport, Quant,
-    RamFit, SplitInputs, VramFit, GPU_DECODE_EFFICIENCY, GPU_RESIDENT_WEIGHT_FRACTION,
+    calibrate_with_bench, classify, compute_buffer_bytes, decode_ai, decode_weight_bytes,
+    gpu_bandwidth_gbps, kv_filled_tokens, max_gpu_layers, offload_layers, parse_bench_report,
+    parse_quants, predict_decode_tps_from_bytes, predict_prefill_ms, predict_split_decode_tps,
+    ridge_ai, spread_pct_from_stats, weight_bytes_for, ComputeBufferSource, Confidence,
+    EstimateError, EstimateInputs, EstimateReport, GgufProbe, GpuPlanInfo, HwInputs,
+    MultiEstimateReport, Quant, RamFit, SplitInputs, VramFit, GPU_DECODE_EFFICIENCY,
+    GPU_RESIDENT_WEIGHT_FRACTION,
 };
 use attune_hal::cpu::{theoretical_fp32_gflops, BASELINE_CLOCK_GHZ};
 use attune_hal::HardwareInfo;
@@ -253,6 +254,9 @@ fn load_bench_report(path: &Path) -> Result<BenchReport> {
 struct ReportContext<'a> {
     label: &'a str,
     params: u64,
+    /// Routed-expert count for a sparse MoE; decode traffic and prefill use
+    /// it, the RAM/VRAM fit keeps `params`.
+    active_params: Option<u64>,
     prompt_tokens: u64,
     gen_tokens: u64,
     /// GGUF file size; replaces the nominal weight bytes when present.
@@ -280,17 +284,20 @@ struct ReportContext<'a> {
 /// Build one config's report by calling the pure `attune-estimate` math.
 fn build_report(ctx: &ReportContext<'_>, quant: Quant) -> Result<EstimateReport, EstimateError> {
     let weight_bytes = weight_bytes_for(ctx.params, quant, ctx.weight_bytes);
+    // Decode streams only the routed experts of a sparse MoE, never the whole
+    // file; dense models get exactly `weight_bytes` back.
+    let decode_bytes = decode_weight_bytes(ctx.params, ctx.active_params, quant, ctx.weight_bytes);
     let bytes_per_param = weight_bytes / ctx.params as f64;
     // Decode reads the expected filled KV; RAM fit below uses the full window.
     let decode_tps = predict_decode_tps_from_bytes(
-        weight_bytes,
+        decode_bytes,
         ctx.hw.bw_gbps,
         ctx.kv_per_token,
         kv_filled_tokens(ctx.prompt_tokens, ctx.gen_tokens, ctx.ctx),
     )?;
-    let prefill_ms_ttft = ctx
-        .hw
-        .predict_prefill_ms(ctx.params, ctx.prompt_tokens, quant)?;
+    let prefill_ms_ttft =
+        ctx.hw
+            .predict_prefill_ms(ctx.compute_params(), ctx.prompt_tokens, quant)?;
     let ai_star = ridge_ai(ctx.hw.flops_gflops, ctx.hw.bw_gbps)?;
     let workload_ai = decode_ai(bytes_per_param)?;
     let (bottleneck, margin_pct) = classify(workload_ai, ai_star);
@@ -322,12 +329,35 @@ fn build_report(ctx: &ReportContext<'_>, quant: Quant) -> Result<EstimateReport,
         }
     }
 
-    Ok(match ctx.spread_pct {
+    let mut report = match ctx.spread_pct {
         Some(spread) => report
             .with_intervals(spread)
             .with_confidence(Confidence::measured(spread, ctx.spread_method)),
         None => report.with_confidence(Confidence::unavailable(ctx.spread_method)),
-    })
+    };
+    if let Some(note) = moe_note(ctx.params, ctx.active_params) {
+        report = report.with_warning(note);
+    }
+    Ok(report)
+}
+
+impl ReportContext<'_> {
+    /// Parameters the compute-bound prefill term uses: the active (routed)
+    /// count for a sparse MoE, the total otherwise.
+    fn compute_params(&self) -> u64 {
+        attune_estimate::working_params(self.params, self.active_params)
+    }
+}
+
+/// One notice explaining an MoE prediction, `None` for dense models.
+fn moe_note(params: u64, active: Option<u64>) -> Option<String> {
+    let active = active.filter(|&active| active > 0 && active < params)?;
+    Some(format!(
+        "MoE: {:.2}B of {:.2}B parameters are active per token; decode and prefill use the \
+         active count, RAM/VRAM fit keeps every expert",
+        active as f64 / 1e9,
+        params as f64 / 1e9
+    ))
 }
 
 /// Detected GPU facts an estimate needs: a device to plan for and its
@@ -420,6 +450,9 @@ fn build_gpu_report(
         )
     })?;
     let weight_bytes = weight_bytes_for(ctx.params, quant, ctx.weight_bytes);
+    // VRAM must hold every expert (the `max_gpu_layers` plan below uses the
+    // whole file); the decode split only streams the active share.
+    let decode_bytes = decode_weight_bytes(ctx.params, ctx.active_params, quant, ctx.weight_bytes);
     let kv_total_bytes = ctx.kv_per_token * f64::from(ctx.ctx);
     let gpu_block = bench.and_then(|bench| bench.gpu.as_ref());
     let measured_compute = gpu_block.and_then(|gpu| gpu.compute_buffer_bytes);
@@ -439,10 +472,11 @@ fn build_gpu_report(
             kv_total_bytes / 1e9,
         )));
     }
-    let measured_tflops = gpu_block.and_then(|gpu| gpu.measured_prefill_tflops(ctx.params));
+    let measured_tflops =
+        gpu_block.and_then(|gpu| gpu.measured_prefill_tflops(ctx.compute_params()));
     let prefill_tflops = measured_tflops.unwrap_or(GPU_PREFILL_TFLOPS);
     let decode_tps = predict_split_decode_tps(&SplitInputs {
-        weight_bytes,
+        weight_bytes: decode_bytes,
         n_layers,
         gpu_layers,
         kv_bytes: ctx.kv_per_token
@@ -450,7 +484,11 @@ fn build_gpu_report(
         vram_gbps: gpu.vram_gbps,
         ram_gbps: ctx.hw.bw_gbps,
     })?;
-    let prefill_ms_ttft = predict_prefill_ms(ctx.params, ctx.prompt_tokens, prefill_tflops * 1e3)?;
+    let prefill_ms_ttft = predict_prefill_ms(
+        ctx.compute_params(),
+        ctx.prompt_tokens,
+        prefill_tflops * 1e3,
+    )?;
     let flops_gflops = prefill_tflops * 1e3;
     let ai_star = ridge_ai(flops_gflops, gpu.vram_gbps)?;
     let workload_ai = decode_ai(weight_bytes / ctx.params as f64)?;
@@ -515,6 +553,9 @@ fn build_gpu_report(
         report = report.with_warning(
             "GPU prefill uses the 15 TFLOP/s estimate; run `attune bench --model <file> --device gpu` to measure pp",
         );
+    }
+    if let Some(note) = moe_note(ctx.params, ctx.active_params) {
+        report = report.with_warning(note);
     }
     Ok(report)
 }
@@ -908,6 +949,7 @@ pub fn run(
         label,
         display,
         params: params_count,
+        active_params,
         arch,
         kv_per_token,
         ctx_default: ctx_max,
@@ -976,6 +1018,7 @@ pub fn run(
     let context = ReportContext {
         label: &label,
         params: params_count,
+        active_params,
         prompt_tokens,
         gen_tokens,
         weight_bytes,
@@ -1177,6 +1220,12 @@ mod tests {
             push_u64(&mut bytes, params);
         }
         bytes
+    }
+
+    /// Append `<arch>.<suffix>` as a UINT32 key (MoE header fixture).
+    fn push_arch_key(bytes: &mut Vec<u8>, arch: &str, suffix: &str, value: u32) {
+        push_key(bytes, &format!("{arch}.{suffix}"), TYPE_UINT32);
+        push_u32(bytes, value);
     }
 
     fn write_temp_gguf(tag: &str, name: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -1511,6 +1560,7 @@ mod tests {
         ReportContext {
             label: "135M",
             params: 135_000_000,
+            active_params: None,
             prompt_tokens: 512,
             gen_tokens: 128,
             weight_bytes: None,
@@ -1529,6 +1579,48 @@ mod tests {
             spread_pct,
             spread_method,
         }
+    }
+
+    #[test]
+    fn moe_report_streams_the_active_share_and_keeps_the_full_footprint() {
+        let mut ctx = context(None, "test");
+        ctx.params = 30_532_122_624;
+        ctx.active_params = Some(3_353_032_704);
+        ctx.weight_bytes = Some(18_556_685_824);
+        ctx.kv_per_token = 98_304.0;
+        ctx.ctx = 4096;
+
+        let report = build_report(&ctx, Quant::Q4_K_M).expect("MoE report");
+        let decode_bytes = 18_556_685_824.0 * (3_353_032_704.0 / 30_532_122_624.0);
+        let want = predict_decode_tps_from_bytes(
+            decode_bytes,
+            20.0,
+            98_304.0,
+            kv_filled_tokens(512, 128, 4096),
+        )
+        .expect("decode");
+        assert!((report.decode_tps - want).abs() < 1e-9);
+        // Reading the whole file would be ~9x slower.
+        let dense = predict_decode_tps_from_bytes(
+            18_556_685_824.0,
+            20.0,
+            98_304.0,
+            kv_filled_tokens(512, 128, 4096),
+        )
+        .expect("dense decode");
+        assert!(report.decode_tps > 8.0 * dense);
+
+        // Prefill computes only the active experts too.
+        let want_ttft = ctx
+            .hw
+            .predict_prefill_ms(3_353_032_704, 512, Quant::Q4_K_M)
+            .expect("prefill");
+        assert!((report.prefill_ms_ttft.expect("ttft") - want_ttft).abs() < 1e-9);
+        assert!(
+            report.warnings.iter().any(|w| w.starts_with("MoE:")),
+            "{:?}",
+            report.warnings
+        );
     }
 
     #[test]
@@ -1678,6 +1770,43 @@ mod tests {
         );
         assert!(message.contains("`org/model`"), "message: {message}");
         assert!(message.contains("--params"), "message: {message}");
+    }
+
+    #[test]
+    fn resolve_model_reads_the_expert_keys_of_a_moe_file() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        push_u32(&mut bytes, 3);
+        push_u64(&mut bytes, 0); // tensor_count
+        push_u64(&mut bytes, 10); // kv_count
+        push_key(&mut bytes, "general.architecture", TYPE_STRING);
+        push_string(&mut bytes, "qwen3moe");
+        for (suffix, value) in [
+            ("block_count", 48),
+            ("embedding_length", 2048),
+            ("attention.head_count", 32),
+            ("attention.head_count_kv", 4),
+            ("attention.key_length", 128),
+            ("expert_count", 128),
+            ("expert_used_count", 8),
+            ("expert_feed_forward_length", 768),
+        ] {
+            push_arch_key(&mut bytes, "qwen3moe", suffix, value);
+        }
+        push_key(&mut bytes, "general.parameter_count", TYPE_UINT64);
+        push_u64(&mut bytes, 30_532_122_624);
+
+        let path = write_temp_gguf("moe-file", "qwen3-30b-a3b-q4km.gguf", &bytes);
+        let name = path.to_str().expect("temp path is UTF-8");
+        let resolved = resolve_model(Some(name), None, None, false, None).expect("MoE GGUF file");
+
+        assert_eq!(resolved.params, 30_532_122_624);
+        assert_eq!(resolved.active_params, Some(3_353_032_704));
+        assert_eq!(resolved.compute_params(), 3_353_032_704);
+        // Attention stays dense: 2 × 48 × 4 × 128 × 2 B per token.
+        assert_eq!(resolved.kv_per_token, 98_304.0);
+        assert_eq!(resolved.provenance, ModelProvenance::Gguf);
+        cleanup_temp_gguf(&path);
     }
 
     #[test]
