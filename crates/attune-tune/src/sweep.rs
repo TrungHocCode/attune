@@ -2,9 +2,10 @@
 
 use attune_bench::e2e::E2eResult;
 use attune_estimate::{
-    compute_buffer_bytes, kv_elem_bytes, kv_filled_tokens, max_gpu_layers, offload_layers,
-    predict_decode_tps_from_bytes, predict_split_decode_tps, weight_bytes_for, BenchCalibration,
-    CalibrationReport, HwInputs, Quant, RamFit, SplitInputs, GPU_RESIDENT_WEIGHT_FRACTION,
+    compute_buffer_bytes, decode_weight_bytes, kv_elem_bytes, kv_filled_tokens, max_gpu_layers,
+    offload_layers, predict_decode_tps_from_bytes, predict_split_decode_tps, weight_bytes_for,
+    working_params, BenchCalibration, CalibrationReport, HwInputs, Quant, RamFit, SplitInputs,
+    GPU_RESIDENT_WEIGHT_FRACTION,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::str::FromStr;
@@ -102,6 +103,13 @@ impl ThreadShape {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TuneModel {
     pub params: u64,
+    /// Active (routed-expert) parameter count for a sparse MoE model; `None`
+    /// (or an equal total) keeps the dense maths bit-identical.
+    ///
+    /// Decode only streams the routed experts and prefill only computes them,
+    /// but `weight_bytes` / `params` stay the full footprint: RAM and VRAM
+    /// must hold every expert before the model can run at all.
+    pub active_params: Option<u64>,
     pub weight_bytes: Option<u64>,
     pub kv_f16_per_token: f64,
     /// Number of transformer layers when the architecture is known; `None`
@@ -117,6 +125,7 @@ impl TuneModel {
     pub fn nominal(params: u64) -> Self {
         Self {
             params,
+            active_params: None,
             weight_bytes: None,
             kv_f16_per_token: 0.0,
             n_layers: None,
@@ -130,9 +139,24 @@ impl TuneModel {
             .map_or((1.0, 1.0), |shape| shape.efficiency(n_threads))
     }
 
+    /// Parameter count the compute-bound terms use: active params for a
+    /// sparse MoE, the total otherwise.
+    pub fn compute_params(&self) -> u64 {
+        working_params(self.params, self.active_params)
+    }
+
     /// Weight bytes for `quant`: the file size when known, else nominal.
+    ///
+    /// This is the resident footprint (RAM/VRAM fit); use
+    /// [`TuneModel::decode_weight_bytes_for`] for the per-token traffic.
     pub fn weight_bytes_for(&self, quant: Quant) -> f64 {
         weight_bytes_for(self.params, quant, self.weight_bytes)
+    }
+
+    /// Weight bytes one decode step streams for `quant`: the active share of
+    /// the footprint for a sparse MoE, the whole footprint otherwise.
+    pub fn decode_weight_bytes_for(&self, quant: Quant) -> f64 {
+        decode_weight_bytes(self.params, self.active_params, quant, self.weight_bytes)
     }
 
     /// KV bytes per token for this config's cache type.
@@ -546,9 +570,10 @@ pub fn prune(
 ///
 /// **Prediction model:**
 /// - decode is [`predict_decode_tps_from_bytes`]: [`TuneModel`] weight bytes
-///   (file size for a GGUF source) plus the KV cache read at the expected
-///   filled length `prompt_tokens + gen_tokens / 2` (capped at `n_ctx`), using
-///   each config's own KV cache element size; no `Arch` means no KV term;
+///   (file size for a GGUF source; the routed-expert share of it for a sparse
+///   MoE) plus the KV cache read at the expected filled length
+///   `prompt_tokens + gen_tokens / 2` (capped at `n_ctx`), using each config's
+///   own KV cache element size; no `Arch` means no KV term;
 /// - TTFT is [`predict_prefill_ms_quant`] for the prompt (`prompt_tokens`,
 ///   clamped to `n_ctx`), divided by the prefill thread efficiency and scaled
 ///   by the decode thread factor when [`TuneModel::thread_shape`] is known
@@ -581,6 +606,8 @@ pub fn rank_by_estimate(
         config.validate()?;
 
         let weight_bytes = model.weight_bytes_for(config.quant);
+        let decode_bytes = model.decode_weight_bytes_for(config.quant);
+        let compute_params = model.compute_params();
         let kv_per_token = model.kv_per_token(config.cache_kv);
         let (decode_tps, ttft_ms) = if config.n_gpu_layers > 0 {
             let Some(gpu) = gpu else {
@@ -603,7 +630,7 @@ pub fn rank_by_estimate(
             // Decode reads the same filled-KV length as the CPU path, split
             // between VRAM and RAM by the offloaded layer fraction.
             let decode_tps = predict_split_decode_tps(&SplitInputs {
-                weight_bytes,
+                weight_bytes: decode_bytes,
                 n_layers,
                 gpu_layers: config.n_gpu_layers,
                 kv_bytes: kv_per_token
@@ -616,7 +643,7 @@ pub fn rank_by_estimate(
             // weights stream over PCIe at ~12 GB/s once per prompt batch
             // (measured assumption from the M7 spike).
             let cpu_bytes = weight_bytes * (1.0 - frac);
-            let prefill_secs = 2.0 * model.params as f64 * prompt_tokens as f64
+            let prefill_secs = 2.0 * compute_params as f64 * prompt_tokens as f64
                 / (gpu.prefill_tflops * 1e12)
                 + cpu_bytes / 12e9 * (prompt_tokens as f64 / f64::from(config.n_batch)).ceil();
             (decode_tps, prefill_secs * 1000.0)
@@ -624,13 +651,13 @@ pub fn rank_by_estimate(
             // Decode reads the expected filled KV; RAM fit below uses the full window.
             let (decode_factor, prefill_factor) = model.thread_factors(config.n_threads);
             let decode_tps = predict_decode_tps_from_bytes(
-                weight_bytes,
+                decode_bytes,
                 hw.bw_gbps,
                 kv_per_token,
                 kv_filled_tokens(prompt_tokens, gen_tokens, config.n_ctx),
             )? * decode_factor;
             let ttft_ms = hw.predict_prefill_ms(
-                model.params,
+                compute_params,
                 prompt_tokens.min(u64::from(config.n_ctx)),
                 config.quant,
             )? / prefill_factor;
@@ -1248,6 +1275,7 @@ mod tests {
     fn kv_model() -> TuneModel {
         TuneModel {
             params: 135_000_000,
+            active_params: None,
             weight_bytes: Some(103_700_000),
             kv_f16_per_token: 100_000.0,
             n_layers: None,
@@ -1287,6 +1315,65 @@ mod tests {
         // q8_0 KV is charged 34/32 B per element, not 2 B.
         let expected_q8 = 20e9 / (103_700_000.0 + 576.0 * 100_000.0 * 34.0 / 64.0);
         assert!((tps(2_048, Quant::Q8_0) - expected_q8).abs() < 1e-6 * expected_q8);
+    }
+
+    #[test]
+    fn moe_decode_streams_the_active_share_but_fit_keeps_the_whole_file() {
+        let model = TuneModel {
+            params: 30_532_122_624,
+            active_params: Some(3_353_032_704),
+            weight_bytes: Some(18_556_685_824),
+            kv_f16_per_token: 98_304.0,
+            n_layers: Some(48),
+            thread_shape: None,
+        };
+        let config = TuneConfig::new(Quant::Q4_K_M, 4_096, 8, 512, Quant::Fp16);
+        let active_bytes = 18_556_685_824.0 * (3_353_032_704.0 / 30_532_122_624.0);
+
+        // 22 GB: the 18.56 GB file plus KV fits under the 90% headroom rule;
+        // decode reads only ~2.04 GB of it.
+        let ranked = rank_by_estimate(
+            std::slice::from_ref(&config),
+            &model,
+            None,
+            hw(),
+            22e9,
+            Objective::Throughput,
+            512,
+            128,
+        )
+        .expect("rank");
+        let want = predict_decode_tps_from_bytes(
+            active_bytes,
+            20.0,
+            98_304.0,
+            kv_filled_tokens(512, 128, 4_096),
+        )
+        .expect("decode");
+        assert!((ranked[0].decode_tps - want).abs() < 1e-9);
+        assert!(ranked[0].fits);
+
+        // Prefill computes the active experts only.
+        let want_ttft = hw()
+            .predict_prefill_ms(3_353_032_704, 512, Quant::Q4_K_M)
+            .expect("prefill");
+        assert!((ranked[0].ttft_ms - want_ttft).abs() < 1e-9);
+
+        // 16 GB: every expert must still be resident, so the same config OOMs
+        // even though its decode rate is unchanged.
+        let ranked = rank_by_estimate(
+            &[config],
+            &model,
+            None,
+            hw(),
+            16e9,
+            Objective::Throughput,
+            512,
+            128,
+        )
+        .expect("rank");
+        assert!(!ranked[0].fits);
+        assert!((ranked[0].decode_tps - want).abs() < 1e-9);
     }
 
     #[test]
@@ -1377,6 +1464,7 @@ mod tests {
     fn qwen3_8b() -> TuneModel {
         TuneModel {
             params: 8_000_000_000,
+            active_params: None,
             weight_bytes: Some(5_027_783_488),
             // 36 layers × 8 KV heads × 128 dim × 2 (K+V) × 2 bytes.
             kv_f16_per_token: 147_456.0,
@@ -1477,6 +1565,7 @@ mod tests {
     fn gpu_configs_respect_the_vram_fit_for_a_14b() {
         let model = TuneModel {
             params: 14_000_000_000,
+            active_params: None,
             weight_bytes: Some(8_988_110_976),
             // 48 layers × 8 KV heads × 128 dim × 2 (K+V) × 2 bytes.
             kv_f16_per_token: 196_608.0,
@@ -1510,6 +1599,7 @@ mod tests {
     fn measured_compute_buffer_changes_the_layer_plan() {
         let model = TuneModel {
             params: 14_000_000_000,
+            active_params: None,
             weight_bytes: Some(8_988_110_976),
             kv_f16_per_token: 196_608.0,
             n_layers: Some(48),
@@ -1671,6 +1761,7 @@ mod tests {
     fn threaded_model(shape: ThreadShape) -> TuneModel {
         TuneModel {
             params: 4_000_000_000,
+            active_params: None,
             weight_bytes: Some(2_400_000_000),
             kv_f16_per_token: 100_000.0,
             n_layers: None,

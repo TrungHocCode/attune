@@ -1303,7 +1303,7 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
     } = select_gpu(
         &gpu_devices,
         bench.as_ref().and_then(|bench| bench.gpu.as_ref()),
-        Some(resolution.params),
+        Some(resolution.compute_params()),
     );
     let mut gpu_note: Option<String> = None;
     let gpu_plan = match device {
@@ -1335,6 +1335,7 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
     // formats, then prune by OOM, context fit, thread count and the cap.
     let model = TuneModel {
         params: resolution.params,
+        active_params: resolution.active_params,
         weight_bytes: resolution.weight_bytes,
         kv_f16_per_token: resolution.arch.as_ref().map_or(0.0, kv_bytes_per_token),
         n_layers: resolution.arch.as_ref().map(|arch| arch.n_layer),
@@ -1634,6 +1635,7 @@ mod tests {
             label: label.to_string(),
             display: label.to_string(),
             params: 135_000_000,
+            active_params: None,
             arch: None,
             kv_per_token: 0.0,
             ctx_default: None,

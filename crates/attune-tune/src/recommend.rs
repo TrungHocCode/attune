@@ -6,9 +6,9 @@
 use crate::sweep::{Device, GpuTarget};
 use attune_estimate::model::registry::{CatalogFile, CatalogModel};
 use attune_estimate::{
-    default_compute_buffer_bytes, host_resident_bytes, kv_bytes_per_token, kv_filled_tokens,
-    max_gpu_layers, offload_layers, predict_decode_tps_from_bytes, predict_split_decode_tps,
-    HwInputs, Quant, SplitInputs,
+    decode_weight_bytes, default_compute_buffer_bytes, host_resident_bytes, kv_bytes_per_token,
+    kv_filled_tokens, max_gpu_layers, offload_layers, predict_decode_tps_from_bytes,
+    predict_split_decode_tps, HwInputs, Quant, SplitInputs,
 };
 use serde::Serialize;
 
@@ -111,6 +111,11 @@ pub struct RecommendRow {
     /// blocks plus the output layer llama.cpp can also place on the GPU), so a
     /// split row can be shown as `g/n` and a full one as `n/n`.
     pub n_layers: Option<u32>,
+    /// Active (routed-expert) parameter count for a sparse MoE row; absent for
+    /// dense models. Only decode traffic and prefill use it — `ram_bytes`
+    /// still holds every expert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_params: Option<u64>,
 }
 
 /// Inputs that are not per model.
@@ -191,8 +196,15 @@ fn cpu_row(
     n_ctx: u32,
     kv: f64,
 ) -> Option<RecommendRow> {
+    // A sparse MoE streams only its routed experts; RAM below keeps the file.
+    let decode_bytes = decode_weight_bytes(
+        model.params,
+        model.active_params,
+        file.quant,
+        Some(file.size),
+    );
     let decode_tps = predict_decode_tps_from_bytes(
-        file.size as f64,
+        decode_bytes,
         hw.bw_gbps,
         kv,
         kv_filled_tokens(opts.prompt_tokens, opts.gen_tokens, n_ctx),
@@ -200,7 +212,7 @@ fn cpu_row(
     .ok()?;
     let ttft_ms = hw
         .predict_prefill_ms(
-            model.params,
+            model.working_params(),
             opts.prompt_tokens.min(u64::from(n_ctx)),
             file.quant,
         )
@@ -221,6 +233,7 @@ fn cpu_row(
         device: "cpu".to_string(),
         gpu_layers: None,
         n_layers: Some(offload_layers(model.arch.n_layer)),
+        active_params: model.active_params,
     })
 }
 
@@ -259,8 +272,16 @@ fn gpu_row(
         return None;
     }
     let frac = f64::from(gpu_layers.min(offloadable)) / f64::from(offloadable);
+    // VRAM still holds every expert (the `max_gpu_layers` plan above uses the
+    // whole file); only the bytes a token streams are the active share.
+    let decode_bytes = decode_weight_bytes(
+        model.params,
+        model.active_params,
+        file.quant,
+        Some(file.size),
+    );
     let decode_tps = predict_split_decode_tps(&SplitInputs {
-        weight_bytes: file.size as f64,
+        weight_bytes: decode_bytes,
         n_layers,
         gpu_layers,
         kv_bytes: kv * f64::from(kv_filled_tokens(opts.prompt_tokens, opts.gen_tokens, n_ctx)),
@@ -273,7 +294,8 @@ fn gpu_row(
     // stream over PCIe once per prompt batch (same model as `tune`).
     let prompt = opts.prompt_tokens.min(u64::from(n_ctx));
     let cpu_bytes = file.size as f64 * (1.0 - frac);
-    let prefill_secs = 2.0 * model.params as f64 * prompt as f64 / (gpu.prefill_tflops * 1e12)
+    let prefill_secs = 2.0 * model.working_params() as f64 * prompt as f64
+        / (gpu.prefill_tflops * 1e12)
         + cpu_bytes / GPU_PREFILL_PCIE_GBPS * (prompt as f64 / GPU_PREFILL_BATCH as f64).ceil();
     let ttft_ms = prefill_secs * 1000.0;
     if !ttft_ms.is_finite() {
@@ -303,6 +325,7 @@ fn gpu_row(
         },
         gpu_layers: Some(gpu_layers),
         n_layers: Some(offloadable),
+        active_params: model.active_params,
     })
 }
 
@@ -432,6 +455,7 @@ mod tests {
             released: released.map(str::to_string),
             gated: false,
             params,
+            active_params: None,
             arch: CatalogArch {
                 n_layer: 32,
                 n_kv_heads: 8,
@@ -504,6 +528,77 @@ mod tests {
 
     fn row<'a>(rows: &'a [RecommendRow], id: &str) -> &'a RecommendRow {
         rows.iter().find(|r| r.model_id == id).expect("row")
+    }
+
+    /// Qwen3-30B-A3B as the catalog carries it: 30.53B total, 3.35B active,
+    /// and the 18.56 GB Q4_K_M file.
+    fn qwen3_30b_a3b() -> CatalogModel {
+        let mut m = model(
+            "qwen3-30b-a3b",
+            30_532_122_624,
+            None,
+            vec![file(Quant::Q4_K_M, 18_556_685_824)],
+        );
+        m.arch = CatalogArch {
+            n_layer: 48,
+            n_kv_heads: 4,
+            head_dim: 128,
+        };
+        m.active_params = Some(3_353_032_704);
+        m
+    }
+
+    #[test]
+    fn a_sparse_moe_passes_the_speed_bar_its_total_params_would_fail() {
+        // Read as dense, the 18.56 GB file streams 18.56 GB per token:
+        // 32 GB/s → 1.7 tok/s, below MIN_PICK_TPS, so no tier pick. With the
+        // routed experts (3.35B of 30.53B) it streams ~2.04 GB → ~15 tok/s.
+        let mut dense = qwen3_30b_a3b();
+        dense.active_params = None;
+
+        let dense_rows = recommend(std::slice::from_ref(&dense), hw(), &opts(24e9));
+        assert!(dense_rows[0].decode_tps < MIN_PICK_TPS, "{dense_rows:?}");
+        assert!(!dense_rows[0].pick);
+
+        let moe_rows = recommend(&[qwen3_30b_a3b()], hw(), &opts(24e9));
+        let row = &moe_rows[0];
+        assert_eq!(row.verdict, Verdict::Fits);
+        assert!(row.decode_tps > MIN_PICK_TPS, "{}", row.decode_tps);
+        assert!(row.decode_tps > 8.0 * dense_rows[0].decode_tps);
+        assert!(row.pick && row.star, "{row:?}");
+        assert_eq!(row.tier, Tier::Large);
+        assert_eq!(row.active_params, Some(3_353_032_704));
+        // Decode is the active share of the file, not the whole file.
+        let kv = 2.0 * 48.0 * 4.0 * 128.0 * 2.0;
+        let expected = predict_decode_tps_from_bytes(
+            18_556_685_824.0 * (3_353_032_704.0 / 30_532_122_624.0),
+            32.0,
+            kv,
+            kv_filled_tokens(512, 128, 4096),
+        )
+        .expect("decode");
+        assert!((row.decode_tps - expected).abs() < 1e-9);
+        // RAM still counts every expert: the file plus the full KV window.
+        assert_eq!(row.ram_bytes, 18_556_685_824 + (kv * 4096.0) as u64);
+    }
+
+    #[test]
+    fn a_16gb_machine_still_reports_the_moe_shortfall_honestly() {
+        // 3.35B active is per-token traffic, not the resident footprint: all
+        // 128 experts must be in RAM, so an 18.56 GB Q4 MoE does not fit 16 GB
+        // and says by how much instead of pretending it does.
+        let rows = recommend(&[qwen3_30b_a3b()], hw(), &opts(16e9));
+        match rows[0].verdict {
+            Verdict::NeedsMore { short_bytes } => {
+                assert!(
+                    (short_bytes as f64 - 2.96e9).abs() < 5e7,
+                    "short_bytes {short_bytes}"
+                );
+            }
+            other => panic!("expected NeedsMore, got {other:?}"),
+        }
+        assert!(!rows[0].pick);
+        assert!(rows[0].decode_tps > MIN_PICK_TPS, "speed is still sane");
     }
 
     #[test]

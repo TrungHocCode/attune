@@ -1928,6 +1928,7 @@
       "released": "2025-04-27",
       "gated": false,
       "params": 30532122624,
+      "active_params": 3353032704,
       "arch": {
         "n_layer": 48,
         "n_kv_heads": 4,
@@ -1961,6 +1962,7 @@
       "released": "2025-07-28",
       "gated": false,
       "params": 30532122624,
+      "active_params": 3353032704,
       "arch": {
         "n_layer": 48,
         "n_kv_heads": 4,
@@ -1994,6 +1996,7 @@
       "released": "2025-07-31",
       "gated": false,
       "params": 30532122624,
+      "active_params": 3353032704,
       "arch": {
         "n_layer": 48,
         "n_kv_heads": 4,

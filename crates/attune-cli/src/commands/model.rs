@@ -65,6 +65,10 @@ pub struct ModelResolution {
     pub display: String,
     /// Parameter count used for the weight footprint.
     pub params: u64,
+    /// Active (routed-expert) parameter count for a sparse MoE model; `None`
+    /// for dense models. Decode traffic and prefill use it, RAM/VRAM fit keeps
+    /// `params`.
+    pub active_params: Option<u64>,
     /// Resolved KV-cache shape, when the source had one.
     pub arch: Option<Arch>,
     /// KV-cache traffic per generated token; 0 when `arch` is unknown.
@@ -90,13 +94,20 @@ pub struct ModelResolution {
     pub source: Option<ModelSource>,
 }
 
+impl ModelResolution {
+    /// Parameter count decode traffic and prefill use: the routed-expert count
+    /// for a sparse MoE, the total otherwise.
+    pub fn compute_params(&self) -> u64 {
+        attune_estimate::working_params(self.params, self.active_params)
+    }
+}
+
 /// The path when `--model` is an existing GGUF file (`.gguf` extension or
 /// `GGUF` magic), which is probed instead of being looked up as a catalog name.
 pub fn as_gguf_path(value: &str) -> Option<&Path> {
     let path = Path::new(value.trim());
     is_gguf_file(path).then_some(path)
 }
-
 /// Resolve model facts from GGUF, fetch/cache, catalog or manual flags.
 ///
 /// The catalog is loaded only when the input reaches the catalog branch, so a
@@ -144,6 +155,8 @@ pub fn resolve_catalog_name(
                     label: entry.name.to_string(),
                     display: format!("{}/{}", entry.provider, entry.name),
                     params: entry.params,
+                    // The built-in registry only lists dense models today.
+                    active_params: None,
                     arch: Some(entry.arch),
                     kv_per_token: kv_bytes_per_token(&entry.arch),
                     ctx_default: Some(entry.ctx_default),
@@ -177,6 +190,7 @@ pub fn resolve_catalog_model(
         label: model.id.clone(),
         display: format!("{}/{}", model.publisher, model.display),
         params: model.params,
+        active_params: model.active_params,
         arch: Some(arch),
         kv_per_token: kv_bytes_per_token(&arch),
         ctx_default: Some(model.ctx_default),
@@ -252,6 +266,7 @@ fn resolve_gguf(name: &str, path: &Path) -> Result<ModelResolution> {
         label: name.to_string(),
         display: shown,
         params,
+        active_params: probe.active_params(),
         arch,
         kv_per_token: arch.map_or(0.0, |arch| kv_bytes_per_token(&arch)),
         ctx_default: probe.facts.context_length,
@@ -280,6 +295,7 @@ fn resolve_hf(name: &str, refresh_catalog: bool) -> Result<ModelResolution> {
         label: resolved.label.clone(),
         display: resolved.label,
         params: resolved.params,
+        active_params: resolved.active_params,
         arch: Some(arch),
         kv_per_token: kv_bytes_per_token(&arch),
         ctx_default: resolved.ctx_default,
@@ -303,6 +319,8 @@ fn resolve_manual(params: Option<&str>, arch: Option<&str>) -> Result<ModelResol
         label: params.trim().to_string(),
         display: params.trim().to_string(),
         params: parse_params(params)?,
+        // `--params` is the total; there is no flag for a routed subset yet.
+        active_params: None,
         arch,
         kv_per_token: arch.map_or(0.0, |arch| kv_bytes_per_token(&arch)),
         ctx_default: None,
@@ -348,6 +366,18 @@ mod tests {
         // estimate does not pin a file, so the nominal footprint stays.
         assert_eq!(resolved.weight_bytes, None);
         assert!(resolved.warnings.is_empty());
+    }
+
+    #[test]
+    fn live_catalog_moe_entry_carries_its_active_params() {
+        let loaded = loaded_snapshot();
+        let resolved = resolve_catalog_name(&loaded, "qwen3-30b-a3b", Some(Quant::Q4_K_M))
+            .expect("MoE catalog id");
+        assert_eq!(resolved.params, 30_532_122_624);
+        assert_eq!(resolved.active_params, Some(3_353_032_704));
+        assert_eq!(resolved.weight_bytes, Some(18_556_685_824));
+        // KV is dense: 48 layers × 4 KV heads × 128 × 2 (K+V) × 2 B.
+        assert_eq!(resolved.kv_per_token, 98_304.0);
     }
 
     #[test]

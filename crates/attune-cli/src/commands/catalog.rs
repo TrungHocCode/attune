@@ -11,7 +11,7 @@ use attune_estimate::model::generate::{
     assemble, guard, parse_base_info, parse_model_list, parse_tree, select, BaseInfo, GenConfig,
     HeaderFacts, ResolvedModel,
 };
-use attune_estimate::model::gguf::probe_gguf_bytes;
+use attune_estimate::model::gguf::{probe_gguf_prefix, GgufPrefix};
 use attune_estimate::model::registry::{parse_catalog, Catalog, CatalogArch};
 use attune_fetch::{fetch_range, fetch_text, HostPolicy};
 
@@ -54,13 +54,19 @@ fn known_facts(previous: Option<&Catalog>, repo: &str, revision: &str) -> Option
                 params: model.params,
                 arch: model.arch,
                 ctx: model.ctx_default,
+                active_params: model.active_params,
             })
     })
 }
 
 fn header_facts(url: &str, policy: &HostPolicy) -> Result<HeaderFacts> {
     let bytes = fetch_range(url, policy, HEADER_BYTES, TIMEOUT)?;
-    let (params, arch, ctx) = probe_gguf_bytes(&bytes).map_err(|err| anyhow!("{err}"))?;
+    let GgufPrefix {
+        params,
+        arch,
+        ctx,
+        active_params,
+    } = probe_gguf_prefix(&bytes).map_err(|err| anyhow!("{err}"))?;
     let arch = arch.ok_or_else(|| anyhow!("no KV shape in the header"))?;
     Ok(HeaderFacts {
         params,
@@ -70,6 +76,7 @@ fn header_facts(url: &str, policy: &HostPolicy) -> Result<HeaderFacts> {
             head_dim: arch.head_dim,
         },
         ctx: ctx.unwrap_or(4096),
+        active_params,
     })
 }
 

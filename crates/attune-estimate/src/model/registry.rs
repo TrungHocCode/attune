@@ -88,6 +88,15 @@ pub struct CatalogModel {
     #[serde(default)]
     pub gated: bool,
     pub params: u64,
+    /// Active (routed-expert) parameter count for a sparse mixture-of-experts
+    /// model: what one decode step reads. `None` for dense models — and for
+    /// catalog entries generated before this field existed, which then fall
+    /// back to the total `params` (the pre-MoE behaviour).
+    ///
+    /// RAM and VRAM still have to hold **all** experts, so `params` remains
+    /// the footprint; only decode traffic and prefill FLOPs use this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_params: Option<u64>,
     pub arch: CatalogArch,
     pub ctx_default: u32,
     pub files: Vec<CatalogFile>,
@@ -142,6 +151,17 @@ impl CatalogModel {
     /// The file for `quant`, if this model ships one.
     pub fn file_for(&self, quant: Quant) -> Option<&CatalogFile> {
         self.files.iter().find(|file| file.quant == quant)
+    }
+
+    /// Parameter count a decode step actually reads: the routed-expert count
+    /// for a sparse MoE entry, else the total.
+    pub fn working_params(&self) -> u64 {
+        super::working_params(self.params, self.active_params)
+    }
+
+    /// True when this entry describes a sparse mixture of experts.
+    pub fn is_moe(&self) -> bool {
+        self.working_params() < self.params
     }
 }
 
@@ -233,6 +253,14 @@ pub fn parse_catalog(text: &str) -> Result<Catalog, EstimateError> {
         }
         if model.files.is_empty() {
             return bad(format!("model `{}` has no files", model.id));
+        }
+        if let Some(active) = model.active_params {
+            if active == 0 || active > model.params {
+                return bad(format!(
+                    "model `{}` has active_params {active} outside 1..={}",
+                    model.id, model.params
+                ));
+            }
         }
         for file in &model.files {
             if !is_sha256(&file.sha256) {
@@ -627,6 +655,35 @@ mod tests {
             );
         }
         assert!(snapshot.models.iter().all(|m| !m.gated));
+    }
+
+    #[test]
+    fn snapshot_moe_entries_carry_their_active_params() {
+        let snapshot = parse_catalog(SNAPSHOT).expect("snapshot parses");
+        for id in [
+            "qwen3-30b-a3b",
+            "qwen3-30b-a3b-instruct-2507",
+            "qwen3-coder-30b-a3b-instruct",
+        ] {
+            let model = snapshot.find(id).expect("MoE entry");
+            assert!(model.is_moe(), "{id} must be sparse");
+            // 30.53B total − 120 unrouted experts × 48 layers × 3 × 2048 × 768.
+            assert_eq!(model.active_params, Some(3_353_032_704), "{id}");
+            assert_eq!(model.working_params(), 3_353_032_704);
+        }
+        let dense = snapshot.find("qwen3-8b").expect("dense entry");
+        assert!(!dense.is_moe());
+        assert_eq!(dense.working_params(), dense.params);
+    }
+
+    #[test]
+    fn rejects_an_active_count_above_the_total() {
+        let text = catalog(SCHEMA, &[model("a", SHA_A)]).replace(
+            r#""params": 4022468096,"#,
+            r#""params": 4022468096, "active_params": 9999999999,"#,
+        );
+        let err = parse_catalog(&text).expect_err("nonsense active count");
+        assert!(err.to_string().contains("active_params"), "{err}");
     }
 
     #[test]

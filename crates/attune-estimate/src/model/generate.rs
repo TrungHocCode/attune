@@ -67,6 +67,8 @@ pub struct HeaderFacts {
     pub params: u64,
     pub arch: CatalogArch,
     pub ctx: u32,
+    /// Active (routed-expert) parameter count for a sparse MoE header.
+    pub active_params: Option<u64>,
 }
 
 /// What the base (original) repo says.
@@ -317,6 +319,7 @@ pub fn assemble(config: &GenConfig, models: Vec<ResolvedModel>, generated_at: &s
                     .map(|date| date.chars().take(10).collect()),
                 gated: false,
                 params: facts.params,
+                active_params: facts.active_params,
                 arch: facts.arch,
                 ctx_default: facts.ctx,
                 files,
@@ -517,6 +520,7 @@ mod tests {
                     head_dim: 128,
                 },
                 ctx: 40_960,
+                active_params: None,
             }),
             base: BaseInfo {
                 created_at: created.map(str::to_string),
@@ -556,6 +560,27 @@ mod tests {
             "x",
         );
         assert!(catalog.models.is_empty());
+    }
+
+    #[test]
+    fn moe_active_params_reach_the_catalog_and_dense_entries_stay_unchanged() {
+        let mut moe = resolved(30_532_122_624, false, Some("2025-04-27"));
+        if let Some(facts) = moe.facts.as_mut() {
+            facts.active_params = Some(3_353_032_704);
+        }
+        let catalog = assemble(&config(), vec![moe], "2026-11-29T03:00:00Z");
+        let text = serde_json::to_string(&catalog).expect("serialize");
+        let parsed = parse_catalog(&text).expect("reparse");
+        assert_eq!(parsed.models[0].active_params, Some(3_353_032_704));
+        assert!(parsed.models[0].is_moe());
+        assert_eq!(parsed.models[0].working_params(), 3_353_032_704);
+
+        // Dense entries omit the key entirely, so the shipped catalog stays
+        // byte-identical for them.
+        let dense = assemble(&config(), vec![resolved(8_190_735_360, false, None)], "x");
+        let text = serde_json::to_string(&dense).expect("serialize");
+        assert!(!text.contains("active_params"), "{text}");
+        assert!(!dense.models[0].is_moe());
     }
 
     #[test]

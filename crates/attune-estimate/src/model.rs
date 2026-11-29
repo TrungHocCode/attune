@@ -22,8 +22,8 @@ pub use fetch::{
     CACHE_DIR, CACHE_FILE, CACHE_MAX_AGE_SECS, FETCH_TIMEOUT_SECS,
 };
 pub use gguf::{
-    is_gguf_file, probe_gguf, probe_gguf_file, GgufFacts, GgufProbe, MAX_HEADER_BYTES,
-    MAX_TENSOR_TABLE_BYTES,
+    is_gguf_file, probe_gguf, probe_gguf_bytes, probe_gguf_file, probe_gguf_prefix, GgufFacts,
+    GgufPrefix, GgufProbe, MAX_HEADER_BYTES, MAX_TENSOR_TABLE_BYTES,
 };
 
 /// Supported weight formats. The JSON names are pinned explicitly so a
@@ -238,6 +238,19 @@ pub const ARCH_PRESETS: &[Arch] = &[
         head_dim: 128,
         kv_layers: None,
     },
+    Arch {
+        name: "qwen3-30b-a3b",
+        // Qwen/Qwen3-30B-A3B-GGUF (Qwen3-30B-A3B-Q4_K_M.gguf) metadata:
+        // `qwen3moe.block_count=48`, `qwen3moe.attention.head_count_kv=4`,
+        // `qwen3moe.attention.key_length=128` (verified 2026-11-29 against
+        // the published file header). Attention is dense on all 48 MoE
+        // layers, so the KV cache is sized exactly like a dense 48-layer
+        // model; only the weights streamed per token shrink, see [`MoeSpec`].
+        n_layer: 48,
+        n_kv_heads: 4,
+        head_dim: 128,
+        kv_layers: None,
+    },
 ];
 
 /// Resolve an `--arch` preset name, case-insensitively.
@@ -309,6 +322,95 @@ pub fn weight_bytes_for(params: u64, quant: Quant, file_bytes: Option<u64>) -> f
         || params as f64 * quant.bytes_per_param(),
         |bytes| bytes as f64,
     )
+}
+
+/// Mixture-of-Experts routing shape read from a GGUF header or a Hugging Face
+/// `config.json`.
+///
+/// Only *routed* experts are described here: shared experts are always active
+/// and therefore already part of every parameter count. Attention stays dense
+/// in every MoE architecture shipped today, so this shape changes the weights
+/// a decode step reads — never the KV cache, which is still sized from
+/// [`Arch`] layer/head counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MoeSpec {
+    /// Routed experts per layer (`num_experts` / `<arch>.expert_count`).
+    pub experts: u32,
+    /// Experts the router activates per token (`num_experts_per_tok` /
+    /// `<arch>.expert_used_count`).
+    pub experts_used: u32,
+}
+
+impl MoeSpec {
+    /// True when the router reads a strict subset of the experts. A "MoE" that
+    /// activates every expert is dense per token and must stay dense here.
+    pub fn is_sparse(self) -> bool {
+        self.experts_used > 0 && self.experts_used < self.experts
+    }
+}
+
+/// Active parameter count of a sparse MoE model from its GGUF facts.
+///
+/// Per token the router skips `(experts - experts_used)` blocks of
+/// `3 × hidden × expert_ff` weights per layer; every other tensor (attention,
+/// norms, embeddings, router, shared experts) is read in full. So:
+///
+/// ```text
+/// active = total − (experts − experts_used) × layers × 3 × hidden × expert_ff
+/// ```
+///
+/// Returns `None` for a dense model, or when the header lacks a value the
+/// formula needs; callers then keep the total count, which is exactly today's
+/// behaviour.
+pub fn moe_active_params(
+    total_params: u64,
+    moe: MoeSpec,
+    n_layer: u32,
+    hidden: u32,
+    expert_ff: u32,
+) -> Option<u64> {
+    if !moe.is_sparse() || n_layer == 0 || hidden == 0 || expert_ff == 0 {
+        return None;
+    }
+    let skipped_experts = u64::from(moe.experts - moe.experts_used);
+    let skipped = skipped_experts
+        .checked_mul(u64::from(n_layer))?
+        .checked_mul(3)?
+        .checked_mul(u64::from(hidden))?
+        .checked_mul(u64::from(expert_ff))?;
+    let active = total_params.checked_sub(skipped)?;
+    (active > 0 && active < total_params).then_some(active)
+}
+
+/// The parameter count a decode step reads: the routed-expert count when it is
+/// a real sparse subset of `params`, otherwise `params` (dense models, older
+/// catalog entries, or a nonsense value).
+pub fn working_params(params: u64, active_params: Option<u64>) -> u64 {
+    active_params
+        .filter(|&active| active > 0 && active < params)
+        .unwrap_or(params)
+}
+
+/// Weight bytes one decode step streams for `quant`.
+///
+/// `active_params` is [`moe_active_params`] for a sparse MoE model and `None`
+/// for a dense one. With a real file size the active share is
+/// `active / total` of that file: a GGUF's tensor bytes track its parameter
+/// counts, and mixed precision shifts both by the same layout. Dense models
+/// and MoE entries without an active count fall through to
+/// [`weight_bytes_for`] unchanged (bit-identical).
+pub fn decode_weight_bytes(
+    params: u64,
+    active_params: Option<u64>,
+    quant: Quant,
+    file_bytes: Option<u64>,
+) -> f64 {
+    let active = working_params(params, active_params);
+    match (active < params, file_bytes) {
+        (true, Some(bytes)) => bytes as f64 * (active as f64 / params as f64),
+        (true, None) => active as f64 * quant.bytes_per_param(),
+        _ => weight_bytes_for(params, quant, file_bytes),
+    }
 }
 
 /// A parsed model description: parameter count plus weight format.
@@ -525,6 +627,11 @@ mod tests {
 
         let qwen = parse_arch("qwen2.5-7b").expect("qwen2.5-7b");
         assert_eq!((qwen.n_layer, qwen.n_kv_heads, qwen.head_dim), (28, 4, 128));
+
+        let moe = parse_arch("qwen3-30b-a3b").expect("qwen3-30b-a3b");
+        assert_eq!((moe.n_layer, moe.n_kv_heads, moe.head_dim), (48, 4, 128));
+        // MoE layers keep a dense KV cache: 2 × 48 × 4 × 128 × 2 B = 96 KiB.
+        assert_eq!(kv_bytes_per_token(moe), 98_304.0);
     }
 
     #[test]
@@ -609,5 +716,68 @@ mod tests {
         );
         let nominal = weight_bytes_for(135_000_000, Quant::Q4_K_M, None);
         assert!((nominal - 135_000_000.0 * 0.6118).abs() < 1.0);
+    }
+
+    #[test]
+    fn dense_decode_bytes_are_bit_identical_to_weight_bytes() {
+        // Every dense caller must see exactly the pre-MoE number.
+        for quant in [Quant::Fp16, Quant::Q8_0, Quant::Q4_0, Quant::Q4_K_M] {
+            for file_bytes in [None, Some(103_700_000)] {
+                assert_eq!(
+                    decode_weight_bytes(135_000_000, None, quant, file_bytes),
+                    weight_bytes_for(135_000_000, quant, file_bytes)
+                );
+                // An active count equal to the total is dense too.
+                assert_eq!(
+                    decode_weight_bytes(135_000_000, Some(135_000_000), quant, file_bytes),
+                    weight_bytes_for(135_000_000, quant, file_bytes)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moe_active_params_drops_only_the_unrouted_experts() {
+        // Qwen3-30B-A3B GGUF header numbers: 48 layers, hidden 2048, 128
+        // experts read 8 at a time with a 768-wide expert FFN.
+        let moe = MoeSpec {
+            experts: 128,
+            experts_used: 8,
+        };
+        assert!(moe.is_sparse());
+        let total = 30_532_122_624_u64;
+        let active = moe_active_params(total, moe, 48, 2048, 768).expect("sparse MoE");
+        // 120 skipped experts × 48 layers × 3 × 2048 × 768 = 27.18B.
+        assert_eq!(active, 3_353_032_704);
+        assert!(active * 8 < total, "active must be far below the total");
+
+        // Dense and incomplete headers keep the total count.
+        let dense = MoeSpec {
+            experts: 8,
+            experts_used: 8,
+        };
+        assert!(!dense.is_sparse());
+        assert_eq!(moe_active_params(total, dense, 48, 2048, 768), None);
+        assert_eq!(moe_active_params(0, moe, 48, 2048, 768), None);
+        assert_eq!(moe_active_params(total, moe, 48, 2048, 0), None);
+        assert_eq!(moe_active_params(total, moe, 0, 2048, 768), None);
+    }
+
+    #[test]
+    fn moe_decode_streams_only_the_active_expert_bytes() {
+        let total = 30_532_122_624_u64;
+        let active = 3_353_032_704_u64;
+        // Nominal: active params at the quant's real bytes per weight.
+        let nominal = decode_weight_bytes(total, Some(active), Quant::Q4_K_M, None);
+        assert!((nominal - active as f64 * Quant::Q4_K_M.bytes_per_param()).abs() < 1.0);
+        assert!(nominal < weight_bytes_for(total, Quant::Q4_K_M, None) / 8.0);
+
+        // File: the active share of the pinned GGUF size, so a 18.56 GB file
+        // streams ~2.04 GB per token, not 18.56 GB.
+        let file = 18_556_685_824_u64;
+        let streamed = decode_weight_bytes(total, Some(active), Quant::Q4_K_M, Some(file));
+        let expected = file as f64 * (active as f64 / total as f64);
+        assert!((streamed - expected).abs() < 1.0);
+        assert!(streamed < file as f64 / 8.0, "{streamed}");
     }
 }

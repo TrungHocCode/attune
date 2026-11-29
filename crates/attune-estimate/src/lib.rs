@@ -35,12 +35,13 @@ pub use gpu::{
     VRAM_SAFETY_MARGIN_BYTES,
 };
 pub use model::{
-    cache_is_fresh, cache_path, fetch_config, is_gguf_file, is_hf_id, kv_bytes_per_token,
-    kv_elem_bytes, kv_filled_tokens, kv_total_bytes, parse_arch, parse_config_json, parse_model,
-    parse_params, parse_quants, probe_gguf, probe_gguf_file, read_cache, resolve_hf_model,
-    weight_bytes_for, write_cache, Arch, CachedConfig, ConfigSource, FetchedConfig, GgufFacts,
-    GgufProbe, KvLayerMix, ModelEntry, ModelSpec, Quant, ResolvedHfModel, ARCH_PRESETS,
-    BITS_PER_WEIGHT, CACHE_DIR, CACHE_FILE, CACHE_MAX_AGE_SECS, FETCH_TIMEOUT_SECS,
+    cache_is_fresh, cache_path, decode_weight_bytes, fetch_config, is_gguf_file, is_hf_id,
+    kv_bytes_per_token, kv_elem_bytes, kv_filled_tokens, kv_total_bytes, moe_active_params,
+    parse_arch, parse_config_json, parse_model, parse_params, parse_quants, probe_gguf,
+    probe_gguf_file, probe_gguf_prefix, read_cache, resolve_hf_model, weight_bytes_for,
+    working_params, write_cache, Arch, CachedConfig, ConfigSource, FetchedConfig, GgufFacts,
+    GgufPrefix, GgufProbe, KvLayerMix, ModelEntry, ModelSpec, MoeSpec, Quant, ResolvedHfModel,
+    ARCH_PRESETS, BITS_PER_WEIGHT, CACHE_DIR, CACHE_FILE, CACHE_MAX_AGE_SECS, FETCH_TIMEOUT_SECS,
     MAX_HEADER_BYTES, MODEL_CATALOG, SLIDING_KV_LAYER_FRACTION,
 };
 pub use prefill::{predict_prefill_ms, predict_prefill_ms_quant};
