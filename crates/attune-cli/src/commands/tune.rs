@@ -16,7 +16,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use attune_bench::e2e::{DEFAULT_GEN_TOKENS, DEFAULT_PROMPT_TOKENS};
@@ -33,8 +33,9 @@ use attune_tune::export::hardware_fingerprint_with_gpu;
 use attune_tune::ProfileInputs;
 use attune_tune::{
     calibrate_ranked, expand_full_grid_with_quants, from_best, prune, rank_by_estimate,
-    run_verify_topk, select_configs, stars, Device, GpuTarget, Objective, PruneReason,
-    RankedConfig, TuneConfig, TuneError, TuneModel, TuneReport,
+    run_verify_topk, run_verify_topk_with_gpu, select_configs, stars, Device, GpuTarget, Objective,
+    PruneReason, RankedConfig, ThreadShape, TuneConfig, TuneError, TuneModel, TuneReport,
+    VerifyGpu,
 };
 
 use super::model::{as_gguf_path, resolve_model, ModelResolution};
@@ -168,6 +169,7 @@ struct HardwareResolution {
     avail_bytes: Option<f64>,
     total_bytes: Option<f64>,
     physical_cores: u32,
+    logical_cores: u32,
     /// Detected adapters, empty when the caller only plans for the CPU.
     gpu_devices: Vec<GpuDevice>,
 }
@@ -196,6 +198,7 @@ fn resolve_hardware(gflops: Option<f64>, detect_gpu: bool) -> Result<HardwareRes
             avail_bytes,
             total_bytes,
             physical_cores: detect_physical_cores(),
+            logical_cores: detect_logical_cores(),
             gpu_devices,
         });
     }
@@ -206,6 +209,7 @@ fn resolve_hardware(gflops: Option<f64>, detect_gpu: bool) -> Result<HardwareRes
     let total = hw.memory.total_bytes as f64;
     let total_bytes = (total.is_finite() && total > 0.0).then_some(total);
     let physical_cores = hw.cpu.physical_cores.max(1);
+    let logical_cores = hw.cpu.logical_cores.max(physical_cores);
     let gpu_devices = if detect_gpu {
         hw.gpu.devices.clone()
     } else {
@@ -220,6 +224,7 @@ fn resolve_hardware(gflops: Option<f64>, detect_gpu: bool) -> Result<HardwareRes
             avail_bytes,
             total_bytes,
             physical_cores,
+            logical_cores,
             gpu_devices,
         });
     }
@@ -236,6 +241,7 @@ fn resolve_hardware(gflops: Option<f64>, detect_gpu: bool) -> Result<HardwareRes
             avail_bytes,
             total_bytes,
             physical_cores,
+            logical_cores,
             gpu_devices,
         });
     }
@@ -279,6 +285,20 @@ fn detect_physical_cores() -> u32 {
                 .and_then(|parallelism| u32::try_from(parallelism.get()).ok())
         })
         .unwrap_or(1)
+}
+
+/// Best-effort logical processor count for the thread-efficiency model.
+///
+/// Falls back to the physical count so the thread term never invents SMT
+/// threads that do not exist.
+fn detect_logical_cores() -> u32 {
+    let physical = detect_physical_cores();
+    attune_hal::cpu::detect()
+        .ok()
+        .map(|cpu| cpu.logical_cores)
+        .filter(|cores| *cores > 0)
+        .unwrap_or(physical)
+        .max(physical)
 }
 
 /// A detected GPU that the sweep can plan a layer split against.
@@ -386,6 +406,31 @@ fn gpu_engine_variant() -> &'static str {
     } else {
         "vulkan"
     }
+}
+
+/// The GPU `llama-cli` and `-dev` id used by `--verify` for GPU configs (#10).
+///
+/// An explicit `--llama-cli` is trusted as-is (the user may have only a GPU
+/// build). Otherwise the managed build for this machine's GPU variant must
+/// exist; its `--list-devices` picks the same adapter serve would. Returning
+/// `None` is not an error: GPU candidates keep their estimate and `verify`
+/// warns once.
+fn gpu_verify_backend(
+    explicit: Option<&Path>,
+    gpu_name: Option<&str>,
+) -> Option<(PathBuf, Option<String>)> {
+    let cli = match explicit {
+        Some(path) if !path.as_os_str().is_empty() => path.to_path_buf(),
+        _ => {
+            let home = attune_fetch::home_dir().ok()?;
+            let variant = gpu_engine_variant();
+            attune_fetch::find_installed_variant(&home, "llama-cli", variant)?
+        }
+    };
+    let device = attune_backend::list_devices(&cli)
+        .ok()
+        .and_then(|devices| attune_backend::pick_device(&devices, gpu_name));
+    Some((cli, device))
 }
 
 /// Readable fingerprint for the machine this profile is being saved on.
@@ -1061,6 +1106,7 @@ pub fn run(
         avail_bytes,
         total_bytes,
         physical_cores,
+        logical_cores,
         gpu_devices,
     } = hardware;
     // Sequential with the bandwidth probe above so the two never compete.
@@ -1136,6 +1182,7 @@ pub fn run(
         weight_bytes: resolution.weight_bytes,
         kv_f16_per_token: resolution.arch.as_ref().map_or(0.0, kv_bytes_per_token),
         n_layers: resolution.arch.as_ref().map(|arch| arch.n_layer),
+        thread_shape: Some(ThreadShape::new(physical_cores, logical_cores)),
     };
     let (cpu_grid, cap_from_expand) = expand_full_grid_with_quants(physical_cores, &quants);
     let grid =
@@ -1251,16 +1298,42 @@ pub fn run(
     let mut observed_engine_version = None;
     if let Some(model_path) = verify_model.as_deref() {
         let llama_cli = super::setup::llama_cli_or_installed(verify.llama_cli);
-        let outcome = run_verify_topk(
-            &ranked,
-            objective,
-            verify.top_k,
-            model_path,
-            llama_explicit(llama_cli.as_deref())?,
-            verify.prompt_tokens.unwrap_or(DEFAULT_PROMPT_TOKENS),
-            verify.gen_tokens.unwrap_or(DEFAULT_GEN_TOKENS),
-            verify.ctx,
-        )?;
+        let gpu_backend = ranked
+            .iter()
+            .any(|entry| entry.device == Device::Gpu)
+            .then(|| {
+                gpu_verify_backend(
+                    verify.llama_cli,
+                    gpu_plan.as_ref().map(|plan| plan.target.name.as_str()),
+                )
+            })
+            .flatten();
+        let outcome = match gpu_backend.as_ref() {
+            Some((cli, device)) => run_verify_topk_with_gpu(
+                &ranked,
+                objective,
+                verify.top_k,
+                model_path,
+                llama_explicit(llama_cli.as_deref())?,
+                verify.prompt_tokens.unwrap_or(DEFAULT_PROMPT_TOKENS),
+                verify.gen_tokens.unwrap_or(DEFAULT_GEN_TOKENS),
+                verify.ctx,
+                Some(VerifyGpu {
+                    cli,
+                    device: device.as_deref(),
+                }),
+            )?,
+            None => run_verify_topk(
+                &ranked,
+                objective,
+                verify.top_k,
+                model_path,
+                llama_explicit(llama_cli.as_deref())?,
+                verify.prompt_tokens.unwrap_or(DEFAULT_PROMPT_TOKENS),
+                verify.gen_tokens.unwrap_or(DEFAULT_GEN_TOKENS),
+                verify.ctx,
+            )?,
+        };
         ranked = outcome.configs;
         warnings.extend(outcome.warnings);
         observed_engine_version = outcome.engine_version;
