@@ -344,13 +344,13 @@ mod tests {
 
     fn pin() -> LlamaPin {
         LlamaPin {
-            tag: "b11804".to_string(),
+            tag: "b12845".to_string(),
             assets: vec![
                 LlamaAsset {
                     os: "windows".to_string(),
                     arch: "x86_64".to_string(),
                     variant: "cpu".to_string(),
-                    url: "https://github.com/ggml-org/llama.cpp/releases/download/b11804/llama-b11804-bin-win-cpu-x64.zip".to_string(),
+                    url: "https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-b12845-bin-win-cpu-x64.zip".to_string(),
                     size: 24_067_910,
                     sha256: "3".repeat(64),
                     min_driver: None,
@@ -359,7 +359,7 @@ mod tests {
                     os: "windows".to_string(),
                     arch: "x86_64".to_string(),
                     variant: "vulkan".to_string(),
-                    url: "https://github.com/ggml-org/llama.cpp/releases/download/b11804/llama-b11804-bin-win-vulkan-x64.zip".to_string(),
+                    url: "https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-b12845-bin-win-vulkan-x64.zip".to_string(),
                     size: 25_000_000,
                     sha256: "5".repeat(64),
                     min_driver: None,
@@ -370,13 +370,13 @@ mod tests {
 
     fn cuda_pin() -> LlamaPin {
         LlamaPin {
-            tag: "b11804".to_string(),
+            tag: "b12845".to_string(),
             assets: vec![
                 LlamaAsset {
                     os: "windows".to_string(),
                     arch: "x86_64".to_string(),
                     variant: "cuda12".to_string(),
-                    url: "https://github.com/ggml-org/llama.cpp/releases/download/b11804/llama-b11804-bin-win-cuda-12.4-x64.zip".to_string(),
+                    url: "https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-b12845-bin-win-cuda-12.4-x64.zip".to_string(),
                     size: 2,
                     sha256: "3".repeat(64),
                     min_driver: Some("551.61".to_string()),
@@ -385,7 +385,7 @@ mod tests {
                     os: "windows".to_string(),
                     arch: "x86_64".to_string(),
                     variant: "cuda12".to_string(),
-                    url: "https://github.com/ggml-org/llama.cpp/releases/download/b11804/cudart-llama-bin-win-cuda-12.4-x64.zip".to_string(),
+                    url: "https://github.com/ggml-org/llama.cpp/releases/download/b12845/cudart-llama-bin-win-cuda-12.4-x64.zip".to_string(),
                     size: 3,
                     sha256: "4".repeat(64),
                     min_driver: Some("551.61".to_string()),
@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn setup_skips_when_already_installed() {
         let home = temp_home("installed");
-        let bin = variant_dir(&home, "b11804", "cpu");
+        let bin = variant_dir(&home, "b12845", "cpu");
         std::fs::create_dir_all(&bin).expect("mkdir");
         std::fs::write(bin.join("llama-server.exe"), b"MZ").expect("write");
         match plan_variant(&home, &pin(), "windows", "x86_64", "cpu").expect("plan") {
@@ -470,9 +470,9 @@ mod tests {
                 assert_eq!(
                     downloads[0].archive,
                     home.join("downloads")
-                        .join("llama-b11804-bin-win-cpu-x64.zip")
+                        .join("llama-b12845-bin-win-cpu-x64.zip")
                 );
-                assert_eq!(dest, variant_dir(&home, "b11804", "cpu"));
+                assert_eq!(dest, variant_dir(&home, "b12845", "cpu"));
             }
             other => panic!("{other:?}"),
         }
@@ -492,15 +492,15 @@ mod tests {
                 assert_eq!(
                     downloads[0].archive,
                     home.join("downloads")
-                        .join("llama-b11804-bin-win-cuda-12.4-x64.zip")
+                        .join("llama-b12845-bin-win-cuda-12.4-x64.zip")
                 );
                 assert_eq!(
                     downloads[1].archive,
                     home.join("downloads")
                         .join("cudart-llama-bin-win-cuda-12.4-x64.zip")
                 );
-                assert_eq!(dest, variant_dir(&home, "b11804", "cuda12"));
-                assert_eq!(dest, home.join("llama.cpp").join("b11804-cuda12"));
+                assert_eq!(dest, variant_dir(&home, "b12845", "cuda12"));
+                assert_eq!(dest, home.join("llama.cpp").join("b12845-cuda12"));
             }
             other => panic!("{other:?}"),
         }
