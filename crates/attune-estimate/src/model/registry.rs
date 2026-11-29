@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Arch, EstimateError, Quant};
+use crate::{Arch, EstimateError, KvLayerMix, Quant};
 
 /// The only schema this build understands.
 pub const SCHEMA: &str = "attune-catalog/1";
@@ -110,6 +110,11 @@ pub struct CatalogArch {
     pub n_layer: u32,
     pub n_kv_heads: u32,
     pub head_dim: u32,
+    /// Hybrid/loop layer mix read from the same header. Absent in catalogs
+    /// generated before this field existed, which then keep the dense
+    /// "every stored layer is full attention" assumption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_layers: Option<KvLayerMix>,
 }
 
 impl CatalogArch {
@@ -120,8 +125,7 @@ impl CatalogArch {
             n_layer: self.n_layer,
             n_kv_heads: self.n_kv_heads,
             head_dim: self.head_dim,
-            // The catalog does not carry hybrid layer information yet.
-            kv_layers: None,
+            kv_layers: self.kv_layers,
         }
     }
 }
@@ -555,6 +559,41 @@ mod tests {
                 .min_driver
                 .as_deref(),
             Some("551.61")
+        );
+    }
+
+    #[test]
+    fn catalog_arch_carries_hybrid_and_loop_mixes() {
+        // Old catalogs omit `kv_layers`; they must keep the dense assumption.
+        let old = catalog(SCHEMA, &[model("a", SHA_A)]);
+        let parsed = parse_catalog(&old).expect("old catalog parses");
+        assert_eq!(parsed.models[0].arch.kv_layers, None);
+
+        let text = r#"{ "schema": "attune-catalog/1", "generated_at": "2026-11-29T03:00:00Z",
+          "llama_cpp": { "tag": "b11804", "assets": [] },
+          "models": [{
+            "id": "inkling-2-mini", "display": "Inkling 2 Mini",
+            "publisher": "thinkingmachines", "license": "apache-2.0",
+            "gated": false, "params": 26400000000,
+            "arch": {
+              "n_layer": 24, "n_kv_heads": 8, "head_dim": 128,
+              "kv_layers": {
+                "full": 4, "sliding": 20, "conv": 0,
+                "loops": { "passes": 3, "full": 2, "sliding": 10, "conv": 0 }
+              }
+            },
+            "ctx_default": 4096,
+            "files": [{ "quant": "q4_k_m", "repo": "unsloth/Inkling-2-Mini-GGUF",
+              "file": "Inkling-2-Mini-UD-Q4_K_M.gguf", "revision": "0123abcd",
+              "size": 16610544608, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }]
+          }] }"#;
+        let parsed = parse_catalog(text).expect("loop catalog parses");
+        let arch = parsed.models[0].arch.to_arch();
+        assert_eq!(arch.n_layer, 24);
+        assert_eq!(arch.kv_layers.map(KvLayerMix::applications), Some(48));
+        assert_eq!(
+            crate::model::kv_bytes_per_token(&arch),
+            2.0 * 18.0 * 8.0 * 128.0 * 2.0
         );
     }
 

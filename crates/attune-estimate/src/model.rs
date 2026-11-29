@@ -144,7 +144,7 @@ impl std::str::FromStr for Quant {
     }
 }
 
-/// Per-layer KV-cache layout for hybrid stacks.
+/// Per-layer KV-cache layout for hybrid and looped stacks.
 ///
 /// A dense transformer keeps a full KV cache on every layer. Hybrid models mix
 /// full attention, sliding-window attention and convolution/SSM blocks, so the
@@ -159,6 +159,33 @@ pub struct KvLayerMix {
     pub sliding: u32,
     /// Layers with no KV cache at all (convolution, SSM, recurrent).
     pub conv: u32,
+    /// Re-used core block, when the stack is a loop transformer.
+    ///
+    /// Omitted from older cache entries and for ordinary stacks, which keep
+    /// exactly one application per stored layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loops: Option<KvLoop>,
+}
+
+/// A shared core block re-applied `passes` times (loop transformer).
+///
+/// Weight sharing is not KV sharing: every application of the core keeps its
+/// own K/V history, so the core multiplies KV bytes (and per-token attention
+/// work) by `passes` while the weight footprint stays that of the stored
+/// layers. `thinkingmachines/Inkling-2-Mini` is the reference shape: 24 stored
+/// layers = prelude 0-5 (1 pass) + core 6-17 (3 passes) + coda 18-23 (1 pass),
+/// i.e. 48 layer applications, but the same 24 layers of weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KvLoop {
+    /// Total applications of a core layer (2 or more; 1 is "no loop").
+    pub passes: u32,
+    /// Full-attention layers inside the re-used core.
+    pub full: u32,
+    /// Sliding-window layers inside the re-used core.
+    pub sliding: u32,
+    /// Convolution/SSM layers inside the re-used core (no KV cache).
+    #[serde(default)]
+    pub conv: u32,
 }
 
 /// Share of a full KV cache kept by one sliding-window layer.
@@ -170,19 +197,44 @@ pub struct KvLayerMix {
 pub const SLIDING_KV_LAYER_FRACTION: f64 = 0.25;
 
 impl KvLayerMix {
+    /// Extra applications the loop core adds on top of its stored layers.
+    fn extra_passes(self) -> (u32, u32, u32) {
+        self.loops.map_or((0, 0, 0), |loops| {
+            (loops.passes.saturating_sub(1), loops.full, loops.sliding)
+        })
+    }
+
     /// Effective number of full-KV layers.
     ///
     /// Sliding layers are counted at [`SLIDING_KV_LAYER_FRACTION`] because the
     /// estimator has no context length here: a 4K window inside a 16K default
     /// context keeps a quarter of the bytes. Convolution/SSM layers keep
-    /// nothing. This is a labelled approximation, not a measured ratio.
+    /// nothing. Loop-core layers are counted once per extra pass for the same
+    /// reason: each application owns its own cache. This is a labelled
+    /// approximation, not a measured ratio.
     pub fn effective_layers(self) -> f64 {
-        f64::from(self.full) + f64::from(self.sliding) * SLIDING_KV_LAYER_FRACTION
+        let (extra, extra_full, extra_sliding) = self.extra_passes();
+        let full = f64::from(self.full) + f64::from(extra) * f64::from(extra_full);
+        let sliding = f64::from(self.sliding) + f64::from(extra) * f64::from(extra_sliding);
+        full + sliding * SLIDING_KV_LAYER_FRACTION
     }
 
-    /// True when every layer is full attention, so no scaling is needed.
+    /// Layer applications the stack performs per token, KV or not.
+    ///
+    /// Dense stacks return [`Self::full`] + [`Self::sliding`] + [`Self::conv`].
+    /// A loop transformer adds every extra core pass, so Inkling-2-Mini's
+    /// 24 stored layers (12 of them a 3-pass core) yield 48.
+    pub fn applications(self) -> u32 {
+        let (extra, extra_full, extra_sliding) = self.extra_passes();
+        let stored = self.full + self.sliding + self.conv;
+        let repeated = extra * (extra_full + extra_sliding + self.loops.map_or(0, |l| l.conv));
+        stored + repeated
+    }
+
+    /// True when every stored layer is full attention and nothing is re-run,
+    /// so no scaling is needed.
     pub fn is_dense(self) -> bool {
-        self.sliding == 0 && self.conv == 0
+        self.sliding == 0 && self.conv == 0 && self.loops.is_none()
     }
 }
 
@@ -279,7 +331,8 @@ pub fn parse_arch(input: &str) -> Result<&'static Arch, EstimateError> {
 ///
 /// `effective_layers` is [`Arch::n_layer`] for a dense model and
 /// [`KvLayerMix::effective_layers`] for a hybrid one (full layers plus a
-/// fraction of the sliding layers; convolution layers count zero).
+/// fraction of the sliding layers; convolution layers count zero; loop-core
+/// layers count once per extra pass).
 ///
 /// This is the per-token KV *read* that decode adds on top of the weights;
 /// multiply by the context length with [`kv_total_bytes`].
@@ -679,6 +732,7 @@ mod tests {
                 full: 6,
                 sliding: 5,
                 conv: 13,
+                loops: None,
             }),
         };
         let hybrid = kv_bytes_per_token(&arch);
@@ -716,6 +770,45 @@ mod tests {
         );
         let nominal = weight_bytes_for(135_000_000, Quant::Q4_K_M, None);
         assert!((nominal - 135_000_000.0 * 0.6118).abs() < 1.0);
+    }
+
+    #[test]
+    fn loop_cores_multiply_kv_but_not_weights() {
+        // Inkling-2-Mini: 24 stored layers, 4 full (one every 6) and 20
+        // sliding, with layers 6-17 re-applied 3 times.
+        let arch = Arch {
+            name: "inkling2-loop",
+            n_layer: 24,
+            n_kv_heads: 8,
+            head_dim: 128,
+            kv_layers: Some(KvLayerMix {
+                full: 4,
+                sliding: 20,
+                conv: 0,
+                loops: Some(KvLoop {
+                    passes: 3,
+                    full: 2,
+                    sliding: 10,
+                    conv: 0,
+                }),
+            }),
+        };
+        let mix = arch.kv_layers.expect("mix");
+        // 12 prelude/coda layers once + 12 core layers three times.
+        assert_eq!(mix.applications(), 48);
+        // 4 + 2 extra full = 8; (20 + 20 extra sliding) × 0.25 = 10.
+        assert!((mix.effective_layers() - 18.0).abs() < 1e-12);
+        assert_eq!(kv_bytes_per_token(&arch), 2.0 * 18.0 * 8.0 * 128.0 * 2.0);
+
+        // Without the loop the same stack would read 4 + 5 = 9 layer-caches.
+        let no_loop = Arch {
+            kv_layers: Some(KvLayerMix { loops: None, ..mix }),
+            ..arch
+        };
+        assert_eq!(no_loop.kv_layers.map(KvLayerMix::applications), Some(24));
+        assert_eq!(kv_bytes_per_token(&no_loop), 2.0 * 9.0 * 8.0 * 128.0 * 2.0);
+        // Weights still come from the 24 stored layers (Arch::n_layer).
+        assert_eq!(arch.n_layer, 24);
     }
 
     #[test]

@@ -518,6 +518,7 @@ mod tests {
                     n_layer: 36,
                     n_kv_heads: 8,
                     head_dim: 128,
+                    kv_layers: None,
                 },
                 ctx: 40_960,
                 active_params: None,

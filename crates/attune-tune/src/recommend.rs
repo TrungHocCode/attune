@@ -460,6 +460,7 @@ mod tests {
                 n_layer: 32,
                 n_kv_heads: 8,
                 head_dim: 128,
+                kv_layers: None,
             },
             ctx_default: 32_768,
             files,
@@ -507,6 +508,7 @@ mod tests {
             n_layer: 36,
             n_kv_heads: 8,
             head_dim: 128,
+            kv_layers: None,
         };
         m
     }
@@ -522,6 +524,7 @@ mod tests {
             n_layer: 48,
             n_kv_heads: 8,
             head_dim: 128,
+            kv_layers: None,
         };
         m
     }
@@ -543,6 +546,7 @@ mod tests {
             n_layer: 48,
             n_kv_heads: 4,
             head_dim: 128,
+            kv_layers: None,
         };
         m.active_params = Some(3_353_032_704);
         m
