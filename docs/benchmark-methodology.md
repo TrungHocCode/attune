@@ -575,3 +575,29 @@ the 15 TFLOP/s constant for GPU TTFT in `tune` and `estimate`.
 `estimate --model Qwen3-4B-Q4_K_M.gguf --device gpu --bench-json <bench>`
 then predicts 63.2 tok/s and a 265.5 ms TTFT with the measured 15.5 TFLOP/s
 and 79 MiB buffer, and reports the margin instead of a bare fit flag.
+
+## Pin re-validation b11804 → b12845 (2026-11-29) — blocked
+
+llama.cpp b11804 is re-pinned to **b12845** (build 12845, commit `b80ec40d0`,
+2026-11-29) so `inkling2_loop` GGUFs load: the loop-slot fix landed in b12611
+(#32704), and b12845 is the newest release whose six Windows/Linux asset
+patterns all exist. All eight pinned archives were downloaded and their
+SHA-256 matched the release API digest (Windows CPU 25,413,690 B, Vulkan
+39,399,649 B, CUDA 371,650,106 B + cudart 391,443,627 B; Linux CPU 23,590,777 B,
+Vulkan 37,393,784 B, CUDA 227,455,911 B + cudart 594,379,775 B).
+
+**The proof table was not rerun.** The mandatory quiet guard (RAM free > 4 GB,
+VRAM free > 5 GB) did not hold: with VALORANT, Edge and several agent sessions
+open, the machine reported **1.8 GB RAM available and 4.8 GB VRAM free** at
+50–56 °C. The same guard is why the 2026-11-29 proof rerun discarded an
+earlier pass; running under it would produce numbers that must be thrown away.
+
+What was verified instead: `llama-bench --version` reports `1.1.0-dev
+(build 12845, commit b80ec40d0)` for the pinned CPU and Vulkan builds, and a
+Qwen3-0.6B Q8_0 smoke run works on both (CPU pp128 258 tok/s, tg32 36.6 tok/s;
+Vulkan pp128 3220 tok/s, tg32 129.7 tok/s). That proves the new binaries run,
+not that the v0.7.1 prediction bands still hold.
+
+Until the Qwen3 4B/8B full-offload, 14B split and 4B CPU rows are rerun on a
+quiet machine, treat the pin jump as **unvalidated** and do not merge it.
+

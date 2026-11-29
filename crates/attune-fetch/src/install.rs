@@ -70,7 +70,7 @@ fn build_number(tag: &str) -> Option<u64> {
     tag.strip_prefix('b')?.parse::<u64>().ok()
 }
 
-/// `name` from the newest installed **CPU** build (`b11804` beats `b900`).
+/// `name` from the newest installed **CPU** build (`b12845` beats `b900`).
 /// Variant installs (`<tag>-<variant>`) are ignored.
 pub fn find_installed(home: &Path, name: &str) -> Option<PathBuf> {
     let root = home.join("llama.cpp");
@@ -415,14 +415,14 @@ mod tests {
     #[test]
     fn newest_installed_build_wins() {
         let dir = temp("newest");
-        for tag in ["b900", "b11804"] {
+        for tag in ["b900", "b12845"] {
             let bin = install_dir(&dir, tag);
             std::fs::create_dir_all(&bin).expect("mkdir");
             std::fs::write(bin.join("llama-server"), b"x").expect("write");
         }
         assert_eq!(
             find_installed(&dir, "llama-server"),
-            Some(install_dir(&dir, "b11804").join("llama-server"))
+            Some(install_dir(&dir, "b12845").join("llama-server"))
         );
     }
 
