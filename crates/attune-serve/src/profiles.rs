@@ -5,7 +5,9 @@
 //! created on first use so saving a profile there never fails for a missing
 //! parent.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use attune_profile::MeasuredPerformance;
 
 use crate::ServeError;
 
@@ -54,6 +56,46 @@ pub fn resolve_profile(arg: &str) -> Result<PathBuf, ServeError> {
     })
 }
 
+/// Persist proxy-measured numbers into an existing profile (#12).
+///
+/// The document is updated through [`serde_json::Value`] rather than parsed
+/// back into [`attune_profile::Profile`]: a profile written by a newer attune
+/// may carry keys this build does not know, and a measurement should never
+/// delete them. Only `measured_performance` is inserted; every prediction and
+/// launch flag stays byte-for-byte identical.
+pub fn record_measured(path: &Path, measured: &MeasuredPerformance) -> Result<(), ServeError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ServeError::ReadProfile {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| ServeError::ProfileWrite {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        })?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| ServeError::ProfileWrite {
+            path: path.display().to_string(),
+            message: "profile JSON is not an object".to_string(),
+        })?;
+    let measured_value =
+        serde_json::to_value(measured).map_err(|error| ServeError::ProfileWrite {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        })?;
+    object.insert("measured_performance".to_string(), measured_value);
+    let document =
+        serde_json::to_string_pretty(&value).map_err(|error| ServeError::ProfileWrite {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        })?;
+    std::fs::write(path, document).map_err(|source| ServeError::ProfileWrite {
+        path: path.display().to_string(),
+        message: source.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +136,61 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn record_measured_is_additive_and_keeps_unknown_keys() {
+        let dir = std::env::temp_dir().join(format!("attune-measured-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("profile.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "profile_version": 3,
+                "name": "keep-me",
+                "unknown_future_key": { "nested": 7 },
+                "expected_performance": { "tok_s": 63.2 }
+            }"#,
+        )
+        .expect("write profile");
+
+        let measured = attune_profile::MeasuredPerformance {
+            tok_s: 48.7,
+            ttft_ms: 312.5,
+            tpot_ms: 20.5,
+            samples: 3,
+            source: "chat".to_string(),
+            measured_at: 1_800_000_000,
+        };
+        record_measured(&path, &measured).expect("record measurement");
+
+        let text = std::fs::read_to_string(&path).expect("read profile");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(value["unknown_future_key"]["nested"], 7);
+        assert!(
+            (value["measured_performance"]["tok_s"]
+                .as_f64()
+                .unwrap_or(0.0)
+                - 48.7)
+                .abs()
+                < 1e-9
+        );
+        assert_eq!(value["measured_performance"]["source"], "chat");
+        // The prediction is untouched.
+        assert!(
+            (value["expected_performance"]["tok_s"]
+                .as_f64()
+                .unwrap_or(0.0)
+                - 63.2)
+                .abs()
+                < 1e-9
+        );
+
+        let parsed = attune_profile::Profile::from_json_str(&text).expect("profile parses");
+        assert_eq!(parsed.name, "keep-me");
+        assert_eq!(parsed.measured_performance.expect("measured").samples, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

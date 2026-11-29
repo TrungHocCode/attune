@@ -168,6 +168,47 @@ pub fn resolve_llama_server(explicit: Option<&Path>) -> Result<PathBuf, BackendE
     Ok(chosen)
 }
 
+/// Shared libraries a llama.cpp **GPU** build ships beside its binaries.
+///
+/// llama.cpp publishes one archive per backend, and the archive carries the
+/// matching ggml backend library next to `llama-server`/`llama-cli`. A CPU
+/// archive has only `ggml-cpu-*.dll` / `libggml-cpu.so`, so the presence of a
+/// GPU backend library is a cheap, build-version-independent hint. It is a
+/// hint, not proof: a hand-assembled multi-backend directory could contain
+/// both, and that is still a GPU-capable build (#142).
+pub const GPU_BACKEND_LIBS: &[&str] = &[
+    "ggml-cuda.dll",
+    "ggml-vulkan.dll",
+    "ggml-sycl.dll",
+    "ggml-hip.dll",
+    "ggml-kompute.dll",
+    "ggml-cann.dll",
+    "libggml-cuda.so",
+    "libggml-vulkan.so",
+    "libggml-sycl.so",
+    "libggml-hip.so",
+    "libggml-kompute.so",
+    "libggml-cann.so",
+    "libggml-metal.so",
+    "libggml-metal.dylib",
+    "ggml-metal.dll",
+];
+
+/// Whether `binary` sits next to a GPU backend library (see
+/// [`GPU_BACKEND_LIBS`]).
+///
+/// Used to avoid serving a CPU profile with a GPU build that happens to be
+/// first on `PATH`: on the reference machine that build ran CPU decode at
+/// 4.9 tok/s where the managed CPU build reached 11.6 (#142). Returns `false`
+/// when the parent directory cannot be determined, so an odd path never
+/// blocks a launch.
+pub fn looks_like_gpu_build(binary: &Path) -> bool {
+    let Some(dir) = binary.parent() else {
+        return false;
+    };
+    GPU_BACKEND_LIBS.iter().any(|name| dir.join(name).is_file())
+}
+
 /// A path is "usable" when it is present and not just whitespace.
 fn usable_path(path: Option<&Path>) -> Option<&Path> {
     path.filter(|path| !path.as_os_str().is_empty() && !path.to_string_lossy().trim().is_empty())
@@ -1184,5 +1225,39 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "Drop should kill the child instead of waiting for it"
         );
+    }
+
+    // ---- GPU build detection (#142) ----------------------------------------
+
+    fn temp_build_dir(tag: &str, files: &[&str]) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("attune-gpu-build-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir build dir");
+        for name in files {
+            std::fs::write(dir.join(name), b"x").expect("write probe file");
+        }
+        dir
+    }
+
+    #[test]
+    fn gpu_build_detection_reads_the_sibling_backend_library() {
+        let cpu = temp_build_dir("cpu", &["ggml-cpu-alderlake.dll", "llama-server.exe"]);
+        assert!(!looks_like_gpu_build(&cpu.join("llama-server.exe")));
+
+        let vulkan = temp_build_dir("vulkan", &["ggml-vulkan.dll", "llama-server.exe"]);
+        assert!(looks_like_gpu_build(&vulkan.join("llama-server.exe")));
+
+        let cuda = temp_build_dir("cuda", &["ggml-cuda.dll", "llama-server"]);
+        assert!(looks_like_gpu_build(&cuda.join("llama-server")));
+
+        // A bare binary with no parent directory information is not a GPU
+        // build; the check must never turn an odd path into a refusal.
+        assert!(!looks_like_gpu_build(Path::new("")));
+        assert!(!looks_like_gpu_build(Path::new("llama-server")));
+
+        let _ = std::fs::remove_dir_all(&cpu);
+        let _ = std::fs::remove_dir_all(&vulkan);
+        let _ = std::fs::remove_dir_all(&cuda);
     }
 }

@@ -318,11 +318,20 @@ pub fn ensure_llama_server_for(
 
 /// The explicit `--llama-cli` path, else the `attune setup` install when
 /// the env var and PATH have none (bench resolves those itself).
+/// The `--llama-cli` override, else `ATTUNE_LLAMA_CLI`, else the managed CPU
+/// build, else `None` so the bench resolver searches `PATH`.
+///
+/// The managed build is preferred over an arbitrary `PATH` entry for the same
+/// reason `serve` prefers it (#142): a GPU build on `PATH` runs CPU decode
+/// several times slower, and `--verify` re-scores the CPU ranking from that
+/// measurement. An explicit flag or env value still wins.
 pub fn llama_cli_or_installed(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = explicit {
         return Some(path.to_path_buf());
     }
-    if attune_bench::llama::resolve_llama_cli(None).is_ok() {
+    let env_set =
+        std::env::var_os(attune_bench::llama::ENV_LLAMA_CLI).is_some_and(|value| !value.is_empty());
+    if env_set {
         return None;
     }
     let home = attune_fetch::home_dir().ok()?;

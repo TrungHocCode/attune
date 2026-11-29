@@ -70,6 +70,20 @@ impl Running {
         self.serving.ready_report()
     }
 
+    /// Point-in-time copy of the proxy's measured metrics.
+    pub fn metrics_snapshot(&self) -> attune_serve::metrics::Snapshot {
+        self.proxy.metrics_snapshot()
+    }
+
+    /// Persist the measured numbers and return the prediction comparison.
+    pub fn record_measurement(
+        &self,
+        source: &str,
+    ) -> Result<Option<attune_serve::Measurement>, attune_serve::ServeError> {
+        let snapshot = self.metrics_snapshot();
+        self.serving.record_measurement(&snapshot, source)
+    }
+
     /// Whether Ctrl+C (or [`Running::stop`]) asked the proxy to shut down.
     pub fn shutdown_requested(&self) -> bool {
         self.shutdown.is_requested()
@@ -107,6 +121,11 @@ impl Running {
     /// Serve on this thread until Ctrl+C, then stop the proxy and llama-server.
     pub fn wait(self) -> Result<()> {
         let result = self.proxy.clone().run(&self.shutdown);
+        match self.record_measurement("serve") {
+            Ok(Some(measurement)) => println!("[attune] {}", measurement.summary()),
+            Ok(None) => {}
+            Err(error) => eprintln!("[attune] warning: {error}"),
+        }
         drop(self);
         result.map_err(|error| anyhow!("{error}"))
     }

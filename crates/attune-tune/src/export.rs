@@ -100,6 +100,7 @@ pub fn from_best(
             ram_peak_gb: inputs.ram_peak_gb,
             confidence: inputs.confidence,
         },
+        measured_performance: None,
         fallbacks: Fallbacks {
             if_ram_insufficient: Some(Box::new(RamFallback {
                 n_ctx: fallback_n_ctx,

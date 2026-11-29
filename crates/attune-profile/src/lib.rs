@@ -24,8 +24,9 @@ pub use args::{to_llama_args, to_llama_args_with_device};
 pub use migrate::migrate_value;
 pub use schema::{
     expand_home, now_unix, ComputeConfig, DraftConfig, Engine, ExpectedPerformance, Fallbacks,
-    LoadConfig, ModelConfig, ModelSource, Profile, RamFallback, SamplingDefaults,
-    DEFAULT_FALLBACK_N_CTX, DEFAULT_N_BATCH, DEFAULT_N_CTX, DEFAULT_N_UBATCH, HOME_PREFIX,
+    LoadConfig, MeasuredPerformance, ModelConfig, ModelSource, Profile, RamFallback,
+    SamplingDefaults, DEFAULT_FALLBACK_N_CTX, DEFAULT_N_BATCH, DEFAULT_N_CTX, DEFAULT_N_UBATCH,
+    HOME_PREFIX,
 };
 pub use validate::{validate, ProfileWarning, WarningKind, WarningSeverity};
 

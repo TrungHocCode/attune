@@ -215,6 +215,31 @@ mod tests {
     }
 
     #[test]
+    fn old_profile_migrates_without_inventing_a_measurement() {
+        let value: Value = serde_json::from_str(V0_JSON).expect("parse v0 fixture");
+        let profile = migrate_value(value);
+        assert!(profile.measured_performance.is_none());
+
+        // A document that already has the block keeps it.
+        let with_measurement = json!({
+            "profile_version": 3,
+            "name": "measured",
+            "measured_performance": {
+                "tok_s": 48.7,
+                "ttft_ms": 312.5,
+                "tpot_ms": 20.5,
+                "samples": 7,
+                "source": "serve",
+                "measured_at": 1800000000
+            }
+        });
+        let migrated = migrate_value(with_measurement);
+        let measured = migrated.measured_performance.expect("measured block");
+        assert!((measured.tok_s - 48.7).abs() < 1e-9);
+        assert_eq!(measured.source, "serve");
+    }
+
+    #[test]
     fn v3_gpu_profile_survives_the_upgrade_untouched() {
         let mut original = Profile {
             name: "gpu-profile".to_string(),
