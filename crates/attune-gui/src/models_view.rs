@@ -6,9 +6,9 @@ use std::path::PathBuf;
 
 use attune_estimate::model::registry::{Catalog, CatalogFile, CatalogModel, load_catalog};
 use attune_estimate::{GPU_DECODE_EFFICIENCY, HwInputs, gpu_bandwidth_gbps};
-use attune_hal::HardwareInfo;
-use attune_tune::recommend::{RecommendOptions, RecommendRow, Verdict, recommend};
-use attune_tune::{Device, GpuTarget};
+use attune_hal::{GpuDevice, HardwareInfo};
+use attune_tune::recommend::{RecommendOptions, RecommendRow, Verdict, catalog_rows, recommend};
+use attune_tune::{Device, GPU_PREFILL_TFLOPS, GpuTarget};
 use uicraft::behaviors::DragBehavior;
 use uicraft::prelude::*;
 
@@ -63,8 +63,6 @@ const CELLS_PER_ROW_STRIDE: u64 = 16;
 const RECOMMEND_CTX: u32 = 4096;
 const PROMPT_TOKENS: u64 = 512;
 const GEN_TOKENS: u64 = 128;
-const GPU_PREFILL_TFLOPS: f64 = 15.0;
-const DEFAULT_RAM_BW_GBPS: f64 = 25.0;
 const ROW_HEIGHT: f32 = 32.0;
 const SCROLLBAR_INSET: f64 = 8.0;
 const SCROLLBAR_MIN_THUMB: f64 = 24.0;
@@ -86,6 +84,8 @@ pub struct ModelsState {
     catalog_date: String,
     catalog_origin: String,
     measured_bw_gbps: Option<f64>,
+    estimate_bw_gbps: Option<f64>,
+    estimate_note: Option<&'static str>,
 
     all_rows: Vec<RecommendRow>,
     visible_indices: Vec<usize>,
@@ -128,6 +128,8 @@ impl ModelsState {
             catalog_date,
             catalog_origin,
             measured_bw_gbps: None,
+            estimate_bw_gbps: None,
+            estimate_note: None,
             all_rows: Vec::new(),
             visible_indices: Vec::new(),
             search: TextInput::single_line(ID_MODELS_SEARCH, "", platform),
@@ -177,18 +179,24 @@ impl ModelsState {
     }
 
     pub fn recompute(&mut self, hardware: Option<&HardwareInfo>) {
-        let (hw_inputs, budget_bytes, gpu_target) =
-            build_recommend_inputs(hardware, self.measured_bw_gbps, self.selected_device());
-        let opts = RecommendOptions {
-            budget_bytes,
-            n_ctx: RECOMMEND_CTX,
-            prompt_tokens: PROMPT_TOKENS,
-            gen_tokens: GEN_TOKENS,
-            device: self.selected_device(),
-            gpu: gpu_target,
-            min_params: 0,
-        };
-        self.all_rows = recommend(&self.catalog.models, hw_inputs, &opts);
+        self.estimate_bw_gbps = self.measured_bw_gbps.or_else(|| {
+            let bandwidth = hardware?.memory.theoretical_bandwidth_gbps;
+            (bandwidth.is_finite() && bandwidth > 0.0).then_some(bandwidth * 0.75)
+        });
+        let device = self.selected_device();
+        match build_recommend_inputs(hardware, self.estimate_bw_gbps, device) {
+            Ok((inputs, opts)) => {
+                self.estimate_note = (device == Device::Auto
+                    && opts.gpu.is_none()
+                    && hardware.is_some_and(|hw| hw.gpu.devices.iter().any(is_discrete_gpu)))
+                .then_some("GPU estimate unavailable");
+                self.all_rows = recommend(&self.catalog.models, inputs, &opts);
+            }
+            Err(note) => {
+                self.estimate_note = Some(note);
+                self.all_rows = catalog_rows(&self.catalog.models);
+            }
+        }
         self.refresh_filtered_view();
     }
 
@@ -598,23 +606,31 @@ impl ModelsState {
         content_w: f32,
         tokens: &GeistTokens,
     ) {
-        let bw_label = match self.measured_bw_gbps {
-            Some(bw) => format!("RAM {bw:.1} GB/s (measured)"),
-            None => format!("RAM {DEFAULT_RAM_BW_GBPS:.1} GB/s (estimating...)"),
+        let bw_label = match (self.estimate_bw_gbps, self.measured_bw_gbps) {
+            (Some(bw), Some(_)) => format!("RAM {bw:.1} GB/s (measured)"),
+            (Some(bw), None) => format!("RAM {bw:.1} GB/s (estimated)"),
+            (None, _) => "RAM bandwidth unavailable".to_string(),
         };
+        let hardware_status = self
+            .estimate_note
+            .map_or_else(String::new, |note| format!("{note} · "));
         let summary = format!(
-            "Showing {} of {} entries ({} catalog models · {} {})  ·  {}  ·  click column to sort, scroll wheel to browse",
+            "{hardware_status}{bw_label} · Showing {} of {} entries ({} catalog models · {} {})",
             self.visible_indices.len(),
             self.all_rows.len(),
             self.catalog.models.len(),
             self.catalog_date,
             self.catalog_origin,
-            bw_label
         );
         let muted = GeistTokens::rgb(tokens.fg_muted);
         tree.add_part(
             Some(parent),
             PartSpec::new(ID_MODELS_SUMMARY)
+                .semantics(SemanticsNode::new(
+                    ID_MODELS_SUMMARY,
+                    Role::Status,
+                    summary.clone(),
+                ))
                 .layout(taffy::Style {
                     size: taffy::Size {
                         width: taffy::Dimension::length(content_w),
@@ -1052,63 +1068,62 @@ fn add_detail_list(
 
 fn build_recommend_inputs(
     hardware: Option<&HardwareInfo>,
-    measured_bw_gbps: Option<f64>,
+    bandwidth: Option<f64>,
     device: Device,
-) -> (HwInputs, f64, Option<GpuTarget>) {
-    let (bw_gbps, gflops, avail_bytes, gpu_target) = match hardware {
-        Some(hw) => {
-            let default_bw = if hw.memory.theoretical_bandwidth_gbps > 0.0 {
-                hw.memory.theoretical_bandwidth_gbps * 0.75
-            } else {
-                DEFAULT_RAM_BW_GBPS
-            };
-            let bw = measured_bw_gbps.unwrap_or(default_bw);
-            let flops = if hw.cpu.theoretical_fp32_gflops > 0.0 {
-                hw.cpu.theoretical_fp32_gflops
-            } else {
-                200.0
-            };
-            let avail = if hw.memory.available_bytes > 0 {
-                hw.memory.available_bytes as f64
-            } else {
-                hw.memory.total_bytes as f64 * 0.5
-            };
-            let gpu = if device == Device::Cpu {
-                None
-            } else {
-                pick_gpu_target(hw)
-            };
-            (bw, flops, avail, gpu)
-        }
-        None => (
-            measured_bw_gbps.unwrap_or(DEFAULT_RAM_BW_GBPS),
-            200.0,
-            8e9,
-            None,
-        ),
+) -> Result<(HwInputs, RecommendOptions), &'static str> {
+    let hw = hardware.ok_or("Hardware detection unavailable")?;
+    if hw.memory.available_bytes == 0 {
+        return Err("Available RAM unknown");
+    }
+    let bw_gbps = bandwidth.ok_or("Model estimates unavailable")?;
+    let flops_gflops = hw.cpu.theoretical_fp32_gflops;
+    if !flops_gflops.is_finite() || flops_gflops <= 0.0 {
+        return Err("CPU throughput unknown");
+    }
+    let gpu = if device == Device::Cpu {
+        None
+    } else {
+        pick_gpu_target(hw)
     };
+    if device == Device::Gpu && gpu.is_none() {
+        return Err("GPU estimate unavailable");
+    }
+    Ok((
+        HwInputs {
+            bw_gbps,
+            flops_gflops,
+            int8_gops: None,
+        },
+        RecommendOptions {
+            budget_bytes: hw.memory.available_bytes as f64,
+            n_ctx: RECOMMEND_CTX,
+            prompt_tokens: PROMPT_TOKENS,
+            gen_tokens: GEN_TOKENS,
+            device,
+            gpu,
+            min_params: 0,
+        },
+    ))
+}
 
-    let hw_inputs = HwInputs {
-        bw_gbps,
-        flops_gflops: gflops,
-        int8_gops: None,
-    };
-    (hw_inputs, avail_bytes, gpu_target)
+fn is_discrete_gpu(device: &GpuDevice) -> bool {
+    device.vendor.eq_ignore_ascii_case("nvidia") || device.vendor.eq_ignore_ascii_case("amd")
 }
 
 fn pick_gpu_target(hw: &HardwareInfo) -> Option<GpuTarget> {
-    let dev = hw.gpu.devices.iter().find(|d| {
-        d.vendor.eq_ignore_ascii_case("nvidia") || d.vendor.eq_ignore_ascii_case("amd")
-    })?;
-    let vram_free_bytes = dev.vram_free_bytes.or(dev.vram_total_bytes)?;
-    let vram_gbps = gpu_bandwidth_gbps(&dev.name)? * GPU_DECODE_EFFICIENCY;
-    Some(GpuTarget {
-        name: dev.name.clone(),
-        vram_free_bytes,
-        vram_gbps,
-        prefill_tflops: GPU_PREFILL_TFLOPS,
-        compute_buffer_bytes: None,
-    })
+    hw.gpu
+        .devices
+        .iter()
+        .filter(|gpu| is_discrete_gpu(gpu))
+        .find_map(|gpu| {
+            Some(GpuTarget {
+                name: gpu.name.clone(),
+                vram_free_bytes: gpu.vram_free_bytes?,
+                vram_gbps: gpu_bandwidth_gbps(&gpu.name)? * GPU_DECODE_EFFICIENCY,
+                prefill_tflops: GPU_PREFILL_TFLOPS,
+                compute_buffer_bytes: None,
+            })
+        })
 }
 
 fn find_catalog_file<'a>(model: &'a CatalogModel, quant: &str) -> Option<&'a CatalogFile> {
@@ -1208,7 +1223,11 @@ fn format_row_cells(row: &RecommendRow) -> [String; 9] {
     let quant = row.quant.as_str().to_string();
     let tier = row.tier.label().to_string();
     let dl = format!("{:.1} GB", row.download_bytes as f64 / 1e9);
-    let ram = format!("{:.1} GB", row.ram_bytes as f64 / 1e9);
+    let ram = if row.verdict == Verdict::Unknown {
+        "-".to_string()
+    } else {
+        format!("{:.1} GB", row.ram_bytes as f64 / 1e9)
+    };
     let speed = if row.decode_tps > 0.0 {
         format!("{:.1} tok/s", row.decode_tps)
     } else {
@@ -1227,13 +1246,15 @@ fn format_row_cells(row: &RecommendRow) -> [String; 9] {
             (Some(g), None) => format!("GPU+CPU {g}"),
             _ => "GPU+CPU".to_string(),
         },
-        _ => "CPU".to_string(),
+        "cpu" => "CPU".to_string(),
+        _ => "-".to_string(),
     };
     let fit = match row.verdict {
         Verdict::Fits => "Fits".to_string(),
         Verdict::Tight => "Tight".to_string(),
         Verdict::NeedsMore { short_bytes } => format!("+{:.1} GB", short_bytes as f64 / 1e9),
         Verdict::DoesNotFitVram => "No VRAM".to_string(),
+        Verdict::Unknown => "Unknown".to_string(),
     };
     [name, quant, tier, dl, ram, speed, ttft, runs_on, fit]
 }
@@ -1270,6 +1291,7 @@ fn verdict_order(v: Verdict) -> (u8, u64) {
         Verdict::Tight => (1, 0),
         Verdict::NeedsMore { short_bytes } => (2, short_bytes),
         Verdict::DoesNotFitVram => (3, u64::MAX),
+        Verdict::Unknown => (4, u64::MAX),
     }
 }
 
@@ -1287,4 +1309,51 @@ fn decode_cell_row(id: NodeId) -> Option<usize> {
         return None;
     }
     Some((rel / CELLS_PER_ROW_STRIDE) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recommendations_keep_unknown_memory_separate_from_available_memory() {
+        let mut models = ModelsState::new(None, PlatformProfile::WindowsLinux);
+        let row = models.selected_row().expect("catalog remains browsable");
+        assert_eq!(format_row_cells(row)[8], "Unknown");
+        assert!(models.estimate_bw_gbps.is_none());
+
+        let mut hardware = HardwareInfo::detect().expect("hardware fixture");
+        hardware.memory.available_bytes = 4_000_000_000;
+        hardware.memory.theoretical_bandwidth_gbps = 80.0;
+        hardware.cpu.theoretical_fp32_gflops = 250.0;
+        hardware.gpu.devices = vec![GpuDevice {
+            vendor: "nvidia".into(),
+            name: "RTX 4050 Laptop".into(),
+            vram_total_bytes: Some(6_000_000_000),
+            vram_free_bytes: None,
+            driver: None,
+            source: "fixture".into(),
+        }];
+
+        models.recompute(Some(&hardware));
+        assert_eq!(models.estimate_bw_gbps, Some(60.0));
+        assert_eq!(models.estimate_note, Some("GPU estimate unavailable"));
+        assert!(pick_gpu_target(&hardware).is_none());
+        assert!(models.all_rows.iter().all(|row| row.device == "cpu"));
+
+        models.set_measured_bandwidth(48.0, Some(&hardware));
+        let (inputs, opts) =
+            build_recommend_inputs(Some(&hardware), models.estimate_bw_gbps, Device::Auto)
+                .expect("CPU recommendation inputs");
+        assert_eq!(inputs.bw_gbps, 48.0);
+        assert_eq!(opts.budget_bytes, 4_000_000_000.0);
+
+        hardware.gpu.devices[0].vram_free_bytes = Some(2_000_000_000);
+        assert_eq!(
+            pick_gpu_target(&hardware)
+                .expect("GPU target")
+                .vram_free_bytes,
+            2_000_000_000
+        );
+    }
 }

@@ -65,11 +65,7 @@ impl From<TuneDevice> for Device {
     }
 }
 
-/// Fallback prefill throughput for a GPU target (decimal TFLOP/s).
-/// Used only when the `--bench-json` report has no direct `llama-bench -p`
-/// prefill measurement; measured at ~15 TFLOP/s effective on an RTX 4050
-/// Laptop Vulkan build, low confidence on other GPUs.
-pub(crate) const GPU_PREFILL_TFLOPS: f64 = 15.0;
+pub(crate) use attune_tune::GPU_PREFILL_TFLOPS;
 
 /// `engine.version` when no llama.cpp build was observed (no `--verify`, or
 /// every verification run failed), so the field says so instead of guessing.
@@ -461,16 +457,10 @@ fn recommend_gpu_plan(device: Device, selection: GpuSelection) -> Result<Option<
 /// Vulkan wins when installed, then CUDA 12; a machine with neither still
 /// records `vulkan` (the portable default) rather than inventing a build.
 fn gpu_engine_variant() -> &'static str {
-    let Ok(home) = attune_fetch::home_dir() else {
-        return "vulkan";
-    };
-    if attune_fetch::find_installed_variant(&home, "llama-server", "vulkan").is_some() {
-        "vulkan"
-    } else if attune_fetch::find_installed_variant(&home, "llama-server", "cuda12").is_some() {
-        "cuda12"
-    } else {
-        "vulkan"
-    }
+    attune_fetch::home_dir()
+        .ok()
+        .and_then(|home| attune_fetch::find_installed_gpu(&home, "llama-server"))
+        .map_or("vulkan", |(variant, _)| variant)
 }
 
 /// The GPU `llama-cli` and `-dev` id used by `--verify` for GPU configs (#10).

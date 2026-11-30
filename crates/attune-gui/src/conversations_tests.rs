@@ -11,6 +11,31 @@ use crate::conversation_sessions::Sessions;
 use crate::conversations_view::{EDITOR, MODEL, NEW_CHAT, SEND, recent_id};
 
 #[test]
+fn chat_without_a_managed_server_keeps_the_draft() {
+    let app = AttuneGuiApp::new();
+    let mut harness = TestHarness::new(
+        app,
+        Size {
+            width: 760.0,
+            height: 480.0,
+        },
+    );
+    harness.click_node(NEW_CHAT);
+    harness.click_node(EDITOR);
+    harness.send_ime_commit("Unsent draft");
+    harness.press_key(Key::Enter);
+
+    let sessions = &harness.app().conversations.sessions;
+    assert!(!sessions.has_server());
+    assert!(!sessions.is_busy());
+    assert!(sessions.current().messages.is_empty());
+    assert_eq!(sessions.current().draft, "Unsent draft");
+    let tree = harness.semantics().expect("conversation layout");
+    assert!(tree.find(SEND).expect("send button").disabled);
+    assert!(audit_semantics_tree(&tree).is_empty(), "{:?}", tree.audit());
+}
+
+#[test]
 fn model_trigger_fits_its_label_and_leaves_room_for_send() {
     let viewport = Size {
         width: 760.0,
@@ -89,7 +114,8 @@ fn conversation_stream_stops_and_reopens_with_draft_and_context() {
     });
 
     let mut app = AttuneGuiApp::new();
-    app.conversations.sessions = Sessions::open(Some(path.clone()), url.clone());
+    app.conversations.sessions = Sessions::open(Some(path.clone()));
+    app.conversations.sessions.use_managed_server(Some(&url));
     let viewport = Size {
         width: 760.0,
         height: 480.0,
@@ -219,7 +245,7 @@ fn conversation_stream_stops_and_reopens_with_draft_and_context() {
     drop(harness);
     worker.join().unwrap();
 
-    let reopened = Sessions::open(Some(path), url);
+    let reopened = Sessions::open(Some(path));
     assert_eq!(reopened.entries[0].messages.len(), 4);
     assert_eq!(reopened.entries[0].messages[1].content, "Partial reply");
     assert_eq!(reopened.entries[1].draft, "Separate draft");

@@ -69,6 +69,7 @@ fn fit_label(verdict: Verdict) -> String {
         Verdict::Tight => "⚠ tight".to_string(),
         Verdict::NeedsMore { short_bytes } => format!("❌ needs {} more", gb(short_bytes as f64)),
         Verdict::DoesNotFitVram => "❌ doesn't fit VRAM".to_string(),
+        Verdict::Unknown => "unknown".to_string(),
     }
 }
 

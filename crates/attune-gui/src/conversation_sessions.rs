@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 use uicraft::prelude::EventProxy;
 
 pub(crate) const WAKE_CHAT: u64 = 3;
-#[cfg(not(test))]
-const LOCAL_SERVER: &str = "http://127.0.0.1:8080";
 
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct Conversation {
@@ -51,7 +49,6 @@ pub(crate) struct Sessions {
     pub model: Option<Result<Option<String>, String>>,
     pub model_transitioning: bool,
     pub storage_error: Option<String>,
-    server: String,
     managed_server: Option<String>,
     path: Option<PathBuf>,
     job: Option<ChatJob>,
@@ -62,22 +59,22 @@ pub(crate) struct Sessions {
 impl Sessions {
     #[cfg(test)]
     pub fn local() -> Self {
-        Self::open(None, "http://127.0.0.1:0".into())
+        Self::open(None)
     }
 
     #[cfg(not(test))]
     pub fn local() -> Self {
         match attune_fetch::home_dir() {
-            Ok(home) => Self::open(Some(home.join("conversations.json")), LOCAL_SERVER.into()),
+            Ok(home) => Self::open(Some(home.join("conversations.json"))),
             Err(error) => {
-                let mut sessions = Self::open(None, LOCAL_SERVER.into());
+                let mut sessions = Self::open(None);
                 sessions.storage_error = Some(format!("Chat history unavailable. {error}"));
                 sessions
             }
         }
     }
 
-    pub fn open(path: Option<PathBuf>, server: String) -> Self {
+    pub fn open(path: Option<PathBuf>) -> Self {
         let mut storage_error = None;
         let mut history = Vec::new();
         let mut path = path;
@@ -98,7 +95,6 @@ impl Sessions {
             model: None,
             model_transitioning: false,
             storage_error,
-            server,
             managed_server: None,
             path,
             job: None,
@@ -135,21 +131,23 @@ impl Sessions {
         self.dirty = true;
     }
 
-    fn client(&self) -> ChatClient {
+    pub fn has_server(&self) -> bool {
+        self.managed_server.is_some()
+    }
+
+    fn client(&self) -> Option<ChatClient> {
+        let url = self.managed_server.as_deref()?;
         let key = std::env::var("ATTUNE_API_KEY")
             .ok()
             .filter(|key| !key.trim().is_empty());
-        let url = self.managed_server.as_deref().unwrap_or(&self.server);
-        ChatClient::new(url, key, None)
+        Some(ChatClient::new(url, key, None))
     }
 
     pub fn use_managed_server(&mut self, endpoint: Option<&str>) -> bool {
         if self.managed_server.as_deref() == endpoint {
             return false;
         }
-        if self.job.as_ref().is_some_and(|job| job.managed) {
-            self.stop();
-        }
+        self.stop();
         self.managed_server = endpoint.map(str::to_owned);
         self.models_rx = None;
         self.model = None;
@@ -167,7 +165,9 @@ impl Sessions {
         if self.models_rx.is_some() {
             return;
         }
-        let client = self.client();
+        let Some(client) = self.client() else {
+            return;
+        };
         let (tx, rx) = mpsc::channel();
         self.models_rx = Some(rx);
         std::thread::spawn(move || {
@@ -192,6 +192,9 @@ impl Sessions {
         if self.is_busy() || self.model_transitioning {
             return false;
         }
+        let Some(client) = self.client() else {
+            return false;
+        };
         let active = self.current();
         let (prompt, history) = if retry {
             let Some((message, history)) = active.messages.split_last() else {
@@ -207,7 +210,7 @@ impl Sessions {
             }
             (active.draft.clone(), active.messages.clone())
         };
-        let client = self.client().with_history(history);
+        let client = client.with_history(history);
         if !matches!(self.model, Some(Ok(Some(_)))) {
             self.probe(proxy.clone());
         }
@@ -226,7 +229,6 @@ impl Sessions {
         session.retry = true;
         self.job = Some(ChatJob {
             session: self.active,
-            managed: self.managed_server.is_some(),
             cancel,
             pending,
             has_reply: false,
@@ -316,7 +318,6 @@ impl Drop for Sessions {
 
 struct ChatJob {
     session: usize,
-    managed: bool,
     cancel: ChatCancellation,
     pending: Arc<Mutex<StreamUpdate>>,
     has_reply: bool,

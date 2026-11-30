@@ -17,8 +17,8 @@ use attune_hal::{HardwareInfo, cpu::theoretical_fp32_gflops};
 use attune_profile::{ModelSource, Profile, migrate_value};
 use attune_tune::export::hardware_fingerprint_with_gpu;
 use attune_tune::{
-    Device, GpuTarget, Objective, ProfileInputs, RankedConfig, ThreadShape, TuneModel,
-    expand_full_grid_with_quants, from_best, prune, rank_by_estimate, run_verify_topk,
+    Device, GPU_PREFILL_TFLOPS, GpuTarget, Objective, ProfileInputs, RankedConfig, ThreadShape,
+    TuneModel, expand_full_grid_with_quants, from_best, prune, rank_by_estimate, run_verify_topk,
     select_configs,
 };
 
@@ -199,7 +199,7 @@ pub fn estimate(
                     name: adapter.name.clone(),
                     vram_free_bytes: vram,
                     vram_gbps: bandwidth * GPU_DECODE_EFFICIENCY,
-                    prefill_tflops: 15.0,
+                    prefill_tflops: GPU_PREFILL_TFLOPS,
                     compute_buffer_bytes: None,
                 },
                 adapter.vram_total_bytes.unwrap_or(vram),
@@ -319,16 +319,7 @@ pub fn estimate(
         .local_path
         .as_ref()
         .filter(|_| ranked.iter().any(|entry| entry.device == Device::Cpu))
-        .and_then(|_| {
-            attune_bench::llama::resolve_llama_cli(None)
-                .ok()
-                .or_else(|| {
-                    let home = attune_fetch::home_dir().ok()?;
-                    attune_fetch::find_installed(&home, "llama-cli").or_else(|| {
-                        attune_fetch::find_installed_variant(&home, "llama-cli", "vulkan")
-                    })
-                })
-        });
+        .and_then(|_| resolve_cpu_verify_cli());
     Ok(Ranking {
         configs: ranked,
         warnings,
@@ -450,10 +441,29 @@ impl Ranking {
         profile.model.quant.clone_from(&self.model.quant_label);
         if let Some((gpu, _)) = gpu {
             profile.load_config.gpu_name = Some(gpu.name.clone());
-            profile.engine.variant = "vulkan".to_string();
+            profile.engine.variant = attune_fetch::home_dir()
+                .ok()
+                .and_then(|home| attune_fetch::find_installed_gpu(&home, "llama-server"))
+                .map_or("auto", |(variant, _)| variant)
+                .to_string();
         }
         Some(profile)
     }
+}
+
+fn resolve_cpu_verify_cli() -> Option<PathBuf> {
+    use attune_bench::llama::{ENV_LLAMA_CLI, resolve_llama_cli};
+
+    if std::env::var(ENV_LLAMA_CLI).is_ok_and(|value| !value.trim().is_empty()) {
+        return resolve_llama_cli(None).ok();
+    }
+    let home = attune_fetch::home_dir().ok();
+    home.as_deref()
+        .and_then(|home| attune_fetch::find_installed(home, "llama-cli"))
+        .or_else(|| resolve_llama_cli(None).ok())
+        .or_else(|| {
+            attune_fetch::find_installed_gpu(home.as_deref()?, "llama-cli").map(|(_, path)| path)
+        })
 }
 
 #[derive(Clone)]

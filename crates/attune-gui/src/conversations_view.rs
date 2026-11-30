@@ -591,6 +591,7 @@ impl ConversationsView {
         );
         let (label, color) = match &self.sessions.model {
             _ if self.sessions.model_transitioning => ("Preparing model…", t.fg_muted),
+            _ if !self.sessions.has_server() => ("No model running", t.fg_muted),
             Some(Ok(Some(_))) => ("Local server ready", t.success),
             Some(Ok(None)) => ("No model loaded", t.fg_muted),
             Some(Err(_)) => ("Server unavailable", t.fg_muted),
@@ -725,7 +726,7 @@ impl ConversationsView {
                 model.rsplit(['/', '\\']).next().unwrap_or(model).to_owned()
             }
             (_, Some(profile)) => format!("Profile · {profile}"),
-            _ => "Local model".into(),
+            _ => "Start local model".into(),
         };
         let icon = SERVER.as_ref();
         let scale = scale.max(0.01);
@@ -773,6 +774,7 @@ impl ConversationsView {
             !generating
                 && (self.sessions.is_busy()
                     || self.sessions.model_transitioning
+                    || !self.sessions.has_server()
                     || (!can_retry && self.editor.text().trim().is_empty())),
         );
         if was_disabled && !self.send.is_disabled() && self.focused == Some(SEND) {
