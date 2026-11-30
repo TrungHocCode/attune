@@ -1,59 +1,59 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-11-29T12:03:20Z",
+  "generated_at": "2026-11-30T13:50:03Z",
   "llama_cpp": {
-    "tag": "b11804",
+    "tag": "b12845",
     "assets": [
       {
         "os": "windows",
         "arch": "x86_64",
         "variant": "cpu",
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b11804/llama-b11804-bin-win-cpu-x64.zip",
-        "size": 24067910,
-        "sha256": "3a3e417a0816329829081bdd443e3045ff3b2dbe866fcef89a1d919e941ce23f",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-b12845-bin-win-cpu-x64.zip",
+        "size": 25413690,
+        "sha256": "0e6d18f59279131ba101d7ec8d6000cdf7bd8700a448874659a1808ed0b9c6a0",
         "min_driver": null
       },
       {
         "os": "linux",
         "arch": "x86_64",
         "variant": "cpu",
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b11804/llama-b11804-bin-ubuntu-x64.tar.gz",
-        "size": 22331121,
-        "sha256": "bb800fbd5e905fb8b9887c9a6cb0ab4f14c7267c5f99302874521e7558b0613f",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-b12845-bin-ubuntu-x64.tar.gz",
+        "size": 23590777,
+        "sha256": "aa5efce2c045895d4df5ce053874aaffe2e3bbba93e75d0f8ba4306b87fcaffe",
         "min_driver": null
       },
       {
         "os": "windows",
         "arch": "x86_64",
         "variant": "vulkan",
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b11804/llama-b11804-bin-win-vulkan-x64.zip",
-        "size": 36865203,
-        "sha256": "db9ab31997e93bf713d3dfec6eb1cf1b5a6a5f2940a3d4d111ad0ffab54c87d5",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-b12845-bin-win-vulkan-x64.zip",
+        "size": 39399649,
+        "sha256": "b285c881a21883a3aa61687c2b09046c54dfd423137f35b2cca651936c422693",
         "min_driver": null
       },
       {
         "os": "linux",
         "arch": "x86_64",
         "variant": "vulkan",
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b11804/llama-b11804-bin-ubuntu-vulkan-x64.tar.gz",
-        "size": 34975120,
-        "sha256": "d7805abfa078792f8f48b191047a7e392412cfa3279e1668f04d8cb14ec1d764",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-b12845-bin-ubuntu-vulkan-x64.tar.gz",
+        "size": 37393784,
+        "sha256": "ac8bd88c03ee9b7507ac63132d95919b2ab6b7fb76a7f861404c95c74912018c",
         "min_driver": null
       },
       {
         "os": "windows",
         "arch": "x86_64",
         "variant": "cuda12",
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b11804/llama-b11804-bin-win-cuda-12.4-x64.zip",
-        "size": 272315030,
-        "sha256": "09fe6c2e5b5ad2fc0073f9bd8eb03b42f205b1c5360855393514ec76dd5fdce4",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-b12845-bin-win-cuda-12.4-x64.zip",
+        "size": 371650106,
+        "sha256": "86f9e4822d6a4d5e83e351ae7efc02689898e3c188bc1632d9f07e0aceff3218",
         "min_driver": "551.61"
       },
       {
         "os": "windows",
         "arch": "x86_64",
         "variant": "cuda12",
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b11804/cudart-llama-bin-win-cuda-12.4-x64.zip",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12845/cudart-llama-bin-win-cuda-12.4-x64.zip",
         "size": 391443627,
         "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
         "min_driver": "551.61"
@@ -62,18 +62,18 @@
         "os": "linux",
         "arch": "x86_64",
         "variant": "cuda12",
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b11804/llama-b11804-bin-ubuntu-cuda-12.8-x64.tar.gz",
-        "size": 177931030,
-        "sha256": "0ed79c7a8ce3a5bead13b7c84c2524bb04d3027bcf36047a2ba4c2be5c8ce55c",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-b12845-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        "size": 227455911,
+        "sha256": "63aa7a4d34d053a9f8494159e606243c0d3687fc7a1004397fedae31f21eb0be",
         "min_driver": "550.54"
       },
       {
         "os": "linux",
         "arch": "x86_64",
         "variant": "cuda12",
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b11804/cudart-llama-b11804-bin-ubuntu-cuda-12.8-x64.tar.gz",
-        "size": 594377688,
-        "sha256": "d55607757e3b8f8433aac08d072ab4dd54c09fbd6f304b013d6d86ed2e06996e",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12845/cudart-llama-b12845-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        "size": 594379775,
+        "sha256": "49f122cff5fbcb41568eea3f0c912114920341d09c182020f4bd231868881971",
         "min_driver": "550.54"
       }
     ]
@@ -1928,6 +1928,7 @@
       "released": "2025-04-27",
       "gated": false,
       "params": 30532122624,
+      "active_params": 3353032704,
       "arch": {
         "n_layer": 48,
         "n_kv_heads": 4,
@@ -1961,6 +1962,7 @@
       "released": "2025-07-28",
       "gated": false,
       "params": 30532122624,
+      "active_params": 3353032704,
       "arch": {
         "n_layer": 48,
         "n_kv_heads": 4,
@@ -1994,6 +1996,7 @@
       "released": "2025-07-31",
       "gated": false,
       "params": 30532122624,
+      "active_params": 3353032704,
       "arch": {
         "n_layer": 48,
         "n_kv_heads": 4,
@@ -2214,6 +2217,39 @@
           "revision": "8728e66249190b78dee8404869827328527f6b3b",
           "size": 34820884640,
           "sha256": "eb98ac969a968629efbbfe43ca7f1a511cf5c08f71d2e559ce0c1e0e4270e3df"
+        }
+      ]
+    },
+    {
+      "id": "qwq-32b-preview",
+      "display": "QwQ 32B Preview",
+      "publisher": "Qwen",
+      "license": "apache-2.0",
+      "released": "2024-11-27",
+      "gated": false,
+      "params": 32763876352,
+      "arch": {
+        "n_layer": 64,
+        "n_kv_heads": 8,
+        "head_dim": 128
+      },
+      "ctx_default": 32768,
+      "files": [
+        {
+          "quant": "q4_k_m",
+          "repo": "bartowski/QwQ-32B-Preview-GGUF",
+          "file": "QwQ-32B-Preview-Q4_K_M.gguf",
+          "revision": "8f5be0e405df00fdc3cc2905ca63aaccedafd59f",
+          "size": 19851336544,
+          "sha256": "c499801e682e2379528090c50e106837ca1d69dc3bf3ff3a9af830a0eb49cdf6"
+        },
+        {
+          "quant": "q8_0",
+          "repo": "bartowski/QwQ-32B-Preview-GGUF",
+          "file": "QwQ-32B-Preview-Q8_0.gguf",
+          "revision": "8f5be0e405df00fdc3cc2905ca63aaccedafd59f",
+          "size": 34820885088,
+          "sha256": "a446788180b663723ba614e795cb1603afa01f87ce9f29884cd8a431da3f433b"
         }
       ]
     }
