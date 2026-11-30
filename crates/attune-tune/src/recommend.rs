@@ -7,8 +7,9 @@ use crate::sweep::{Device, GpuTarget};
 use attune_estimate::model::registry::{CatalogFile, CatalogModel};
 use attune_estimate::{
     decode_weight_bytes, default_compute_buffer_bytes, host_resident_bytes, kv_bytes_per_token,
-    kv_filled_tokens, max_gpu_layers, offload_layers, predict_decode_tps_from_bytes,
-    predict_split_decode_tps, HwInputs, Quant, SplitInputs,
+    kv_filled_tokens, max_gpu_layers, moe_active_params_for_arch, offload_layers,
+    predict_decode_tps_from_bytes, predict_split_decode_tps, working_params, HwInputs, Quant,
+    SplitInputs,
 };
 use serde::Serialize;
 
@@ -131,6 +132,9 @@ pub struct RecommendOptions {
     pub device: Device,
     /// The GPU to plan against, when one is usable.
     pub gpu: Option<GpuTarget>,
+    /// Keep only models with at least this many total parameters. `0` keeps
+    /// every tier; the filter runs before picks/stars are assigned.
+    pub min_params: u64,
 }
 
 /// Rank every non-gated catalog model × file. Output order: the star, the
@@ -146,7 +150,10 @@ pub fn recommend(
     opts: &RecommendOptions,
 ) -> Vec<RecommendRow> {
     let mut rows: Vec<(RecommendRow, &CatalogModel)> = Vec::new();
-    for model in models.iter().filter(|m| !m.gated) {
+    for model in models
+        .iter()
+        .filter(|m| !m.gated && m.params >= opts.min_params)
+    {
         let kv = kv_bytes_per_token(&model.arch.to_arch());
         let n_ctx = opts.n_ctx.min(model.ctx_default.max(1));
         for file in &model.files {
@@ -187,6 +194,14 @@ pub fn recommend(
     rows
 }
 
+/// Active count a sparse MoE row should stream, falling back to the preset
+/// table when a catalog was generated before `active_params` existed.
+fn effective_active_params(model: &CatalogModel) -> Option<u64> {
+    model
+        .active_params
+        .or_else(|| moe_active_params_for_arch(&model.arch.to_arch(), model.params))
+}
+
 /// The CPU roofline row: unchanged from before M7 (a `gpu` target is ignored).
 fn cpu_row(
     model: &CatalogModel,
@@ -197,12 +212,9 @@ fn cpu_row(
     kv: f64,
 ) -> Option<RecommendRow> {
     // A sparse MoE streams only its routed experts; RAM below keeps the file.
-    let decode_bytes = decode_weight_bytes(
-        model.params,
-        model.active_params,
-        file.quant,
-        Some(file.size),
-    );
+    let active_params = effective_active_params(model);
+    let decode_bytes =
+        decode_weight_bytes(model.params, active_params, file.quant, Some(file.size));
     let decode_tps = predict_decode_tps_from_bytes(
         decode_bytes,
         hw.bw_gbps,
@@ -233,7 +245,7 @@ fn cpu_row(
         device: "cpu".to_string(),
         gpu_layers: None,
         n_layers: Some(offload_layers(model.arch.n_layer)),
-        active_params: model.active_params,
+        active_params,
     })
 }
 
@@ -274,12 +286,9 @@ fn gpu_row(
     let frac = f64::from(gpu_layers.min(offloadable)) / f64::from(offloadable);
     // VRAM still holds every expert (the `max_gpu_layers` plan above uses the
     // whole file); only the bytes a token streams are the active share.
-    let decode_bytes = decode_weight_bytes(
-        model.params,
-        model.active_params,
-        file.quant,
-        Some(file.size),
-    );
+    let active_params = effective_active_params(model);
+    let decode_bytes =
+        decode_weight_bytes(model.params, active_params, file.quant, Some(file.size));
     let decode_tps = predict_split_decode_tps(&SplitInputs {
         weight_bytes: decode_bytes,
         n_layers,
@@ -294,7 +303,7 @@ fn gpu_row(
     // stream over PCIe once per prompt batch (same model as `tune`).
     let prompt = opts.prompt_tokens.min(u64::from(n_ctx));
     let cpu_bytes = file.size as f64 * (1.0 - frac);
-    let prefill_secs = 2.0 * model.working_params() as f64 * prompt as f64
+    let prefill_secs = 2.0 * working_params(model.params, active_params) as f64 * prompt as f64
         / (gpu.prefill_tflops * 1e12)
         + cpu_bytes / GPU_PREFILL_PCIE_GBPS * (prompt as f64 / GPU_PREFILL_BATCH as f64).ceil();
     let ttft_ms = prefill_secs * 1000.0;
@@ -325,7 +334,7 @@ fn gpu_row(
         },
         gpu_layers: Some(gpu_layers),
         n_layers: Some(offloadable),
-        active_params: model.active_params,
+        active_params,
     })
 }
 
@@ -480,11 +489,63 @@ mod tests {
             gen_tokens: 128,
             device,
             gpu,
+            min_params: 0,
         }
     }
 
     fn opts(budget: f64) -> RecommendOptions {
         opts_for(Device::Cpu, None, budget, 4096)
+    }
+
+    #[test]
+    fn old_catalog_moe_rows_use_the_preset_active_count() {
+        let mut moe = model(
+            "qwen3-30b-a3b",
+            30_532_122_624,
+            None,
+            vec![file(Quant::Q4_K_M, 18_556_685_824)],
+        );
+        moe.active_params = None;
+        moe.arch = CatalogArch {
+            n_layer: 48,
+            n_kv_heads: 4,
+            head_dim: 128,
+            kv_layers: None,
+        };
+        let rows = recommend(&[moe], hw(), &opts(64e9));
+        let row = rows.first().expect("row");
+        assert_eq!(row.active_params, Some(3_353_032_704));
+        // Dense math would stream the whole 18.6 GB file (~1.5 tok/s at
+        // 32 GB/s); the routed experts give several times that.
+        assert!(row.decode_tps > 5.0, "{}", row.decode_tps);
+    }
+
+    #[test]
+    fn min_params_prunes_smaller_tiers_before_starring() {
+        let models = [
+            model(
+                "tiny",
+                500_000_000,
+                None,
+                vec![file(Quant::Q4_K_M, 400_000_000)],
+            ),
+            model(
+                "eight-b",
+                8_190_735_360,
+                None,
+                vec![file(Quant::Q4_K_M, 5_027_783_488)],
+            ),
+        ];
+        let all = recommend(&models, hw(), &opts(64e9));
+        assert!(all.iter().any(|row| row.model_id == "tiny"));
+        assert!(all.iter().any(|row| row.star));
+
+        let mut opts = opts(64e9);
+        opts.min_params = 3_000_000_000;
+        let filtered = recommend(&models, hw(), &opts);
+        assert!(filtered.iter().all(|row| row.model_id != "tiny"));
+        assert!(filtered.iter().any(|row| row.model_id == "eight-b"));
+        assert!(filtered.iter().any(|row| row.star));
     }
 
     fn rtx_4050() -> GpuTarget {
@@ -559,6 +620,14 @@ mod tests {
         // routed experts (3.35B of 30.53B) it streams ~2.04 GB → ~15 tok/s.
         let mut dense = qwen3_30b_a3b();
         dense.active_params = None;
+        // A shape that is not a known MoE preset keeps the dense path (no
+        // resolve-time fallback fills it).
+        dense.arch = CatalogArch {
+            n_layer: 36,
+            n_kv_heads: 8,
+            head_dim: 128,
+            kv_layers: None,
+        };
 
         let dense_rows = recommend(std::slice::from_ref(&dense), hw(), &opts(24e9));
         assert!(dense_rows[0].decode_tps < MIN_PICK_TPS, "{dense_rows:?}");

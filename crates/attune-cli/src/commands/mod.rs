@@ -27,6 +27,17 @@ pub(crate) fn free_now_label() -> &'static str {
     "(free now)"
 }
 
+/// The llama.cpp release the reports were planned against.
+///
+/// The built-in catalog is the source of the pin, so the header cannot drift
+/// from the build `setup` installs. Installed variants are named by `setup`;
+/// this line keeps the estimate context (build) next to the machine context.
+pub(crate) fn engine_label() -> String {
+    let tag = attune_estimate::model::registry::pinned_llama_tag()
+        .unwrap_or_else(|| "unknown".to_string());
+    format!("llama.cpp {tag} (pinned)")
+}
+
 #[derive(Subcommand)]
 pub enum Command {
     /// Maintainer tooling for the model catalog (used by CI)
@@ -126,10 +137,27 @@ pub enum Command {
         #[arg(long, value_name = "GFLOPS")]
         gflops: Option<f64>,
         /// Architecture preset for KV-cache sizing: `llama-3.1-8b`,
-        /// `llama-3.1-70b` or `qwen2.5-7b`. Omit to exclude KV from the
-        /// decode prediction (a warning says so). Not used with `--model`.
+        /// `llama-3.1-70b`, `qwen2.5-7b` or `qwen3-30b-a3b`. Omit to exclude
+        /// KV from the decode prediction (a warning says so). Not used with
+        /// `--model`; pass the numeric overrides below instead.
         #[arg(long, value_name = "NAME")]
         arch: Option<String>,
+        /// Transformer layer count for KV sizing. Overrides the source shape;
+        /// with `--params` (or a GGUF/config missing the keys) pass it
+        /// together with `--kv-heads` and `--head-dim`.
+        #[arg(long, value_name = "N")]
+        layers: Option<u32>,
+        /// Key/value heads per layer (GQA/MQA), for KV sizing
+        #[arg(long, value_name = "N")]
+        kv_heads: Option<u32>,
+        /// Per-head dimension of K/V, for KV sizing
+        #[arg(long, value_name = "N")]
+        head_dim: Option<u32>,
+        /// RAM budget to plan against instead of the RAM available right now,
+        /// e.g. `4G`. Pins the fit check so a different "free now" reading
+        /// between runs cannot change the answer.
+        #[arg(long, value_name = "SIZE")]
+        max_ram: Option<String>,
         /// Prompt/prefill token count used for TTFT (default 512)
         #[arg(long, value_name = "N", default_value_t = 512)]
         prompt_tokens: u64,
@@ -273,12 +301,18 @@ pub enum Command {
         #[arg(long, value_name = "TEXT")]
         system: Option<String>,
     },
-    /// List catalog models that fit this machine
+    /// List catalog models that fit this machine (the canonical browser;
+    /// `tune` without a model is the same thing)
     Recommend {
         /// RAM budget to plan against instead of the RAM available right now,
         /// e.g. `4G` (keeps room for other apps)
         #[arg(long, value_name = "SIZE")]
         max_ram: Option<String>,
+        /// Keep only models with at least this many parameters, e.g. `3B`.
+        /// The catalog ranks by file size, so this is the honest quality
+        /// floor: smaller tiers are pruned before the stars are assigned.
+        #[arg(long, value_name = "SIZE")]
+        min_params: Option<String>,
         /// Where each model should run: auto (the best device for it), cpu or
         /// gpu. `gpu` fails when no usable GPU is detected.
         #[arg(long, value_enum, default_value = "auto")]
@@ -294,7 +328,8 @@ pub enum Command {
         json: bool,
     },
     /// Find the fastest llama.cpp settings for a model and save them as a
-    /// profile (without `--model`: recommend models)
+    /// profile (without `--model`: recommend models, the same as
+    /// `attune recommend`; see also `attune recommend` for browsing)
     #[command(group(
         ArgGroup::new("model_source")
             .required(false)
@@ -311,10 +346,23 @@ pub enum Command {
         /// `--model` for models outside the catalog.
         #[arg(long, value_name = "SIZE")]
         params: Option<String>,
-        /// Architecture preset for the report/display: `llama-3.1-8b`,
-        /// `llama-3.1-70b` or `qwen2.5-7b`. Not used with `--model`.
+        /// Architecture preset for KV-cache sizing: `llama-3.1-8b`,
+        /// `llama-3.1-70b`, `qwen2.5-7b` or `qwen3-30b-a3b`. Reports the
+        /// preset name in the header and sizes the KV cache from it. Not used
+        /// with `--model`; pass the numeric overrides below instead.
         #[arg(long, value_name = "NAME")]
         arch: Option<String>,
+        /// Transformer layer count for KV sizing. Overrides the source shape;
+        /// with `--params` (or a GGUF/config missing the keys) pass it
+        /// together with `--kv-heads` and `--head-dim`.
+        #[arg(long, value_name = "N")]
+        layers: Option<u32>,
+        /// Key/value heads per layer (GQA/MQA), for KV sizing
+        #[arg(long, value_name = "N")]
+        kv_heads: Option<u32>,
+        /// Per-head dimension of K/V, for KV sizing
+        #[arg(long, value_name = "N")]
+        head_dim: Option<u32>,
         /// Weight format(s) to rank: `fp16`, `q8_0`, `q4_0` or `q4_k_m`.
         /// Comma-separate to sweep several, e.g. `q4_k_m,q8_0`
         #[arg(long, value_name = "QUANT[,QUANT...]", default_value = "q4_k_m")]
@@ -380,10 +428,15 @@ pub enum Command {
         /// cross-quant warning can be produced. Used only with `--calibrate`.
         #[arg(long, value_name = "QUANT", requires = "bench_json")]
         bench_quant: Option<String>,
-        /// Recommend mode: RAM budget to plan against instead of the RAM
-        /// available right now, e.g. `4G` (keeps room for other apps)
+        /// RAM budget to plan against instead of the RAM available right now,
+        /// e.g. `4G` (keeps room for other apps; also pins the recommend-mode
+        /// budget)
         #[arg(long, value_name = "SIZE")]
         max_ram: Option<String>,
+        /// Recommend mode: keep only models with at least this many
+        /// parameters, e.g. `3B` (prunes smaller tiers before starring)
+        #[arg(long, value_name = "SIZE")]
+        min_params: Option<String>,
         /// Recommend mode: show every catalog model and quant
         #[arg(long)]
         all: bool,
@@ -444,6 +497,10 @@ pub fn dispatch(command: Command) -> Result<()> {
             spread_pct,
             gflops,
             arch,
+            layers,
+            kv_heads,
+            head_dim,
+            max_ram,
             prompt_tokens,
             gen_tokens,
             ctx,
@@ -461,6 +518,12 @@ pub fn dispatch(command: Command) -> Result<()> {
             spread_pct,
             gflops,
             arch.as_deref(),
+            model::ArchOverrides {
+                n_layer: layers,
+                n_kv_heads: kv_heads,
+                head_dim,
+            },
+            max_ram.as_deref(),
             prompt_tokens,
             gen_tokens,
             ctx,
@@ -534,15 +597,26 @@ pub fn dispatch(command: Command) -> Result<()> {
         ),
         Command::Recommend {
             max_ram,
+            min_params,
             device,
             all,
             refresh_catalog,
             json,
-        } => tune::run_recommend(max_ram.as_deref(), all, refresh_catalog, device, json),
+        } => tune::run_recommend(
+            max_ram.as_deref(),
+            min_params.as_deref(),
+            all,
+            refresh_catalog,
+            device,
+            json,
+        ),
         Command::Tune {
             model,
             params,
             arch,
+            layers,
+            kv_heads,
+            head_dim,
             quant,
             objective,
             bandwidth_gbps,
@@ -561,6 +635,7 @@ pub fn dispatch(command: Command) -> Result<()> {
             calibrate,
             bench_quant,
             max_ram,
+            min_params,
             all,
             refresh_catalog,
             verbose,
@@ -569,6 +644,11 @@ pub fn dispatch(command: Command) -> Result<()> {
             model: model.as_deref(),
             params: params.as_deref(),
             arch: arch.as_deref(),
+            arch_overrides: model::ArchOverrides {
+                n_layer: layers,
+                n_kv_heads: kv_heads,
+                head_dim,
+            },
             quant: &quant,
             objective: &objective,
             bandwidth_gbps,
@@ -590,6 +670,7 @@ pub fn dispatch(command: Command) -> Result<()> {
             calibrate,
             recommend: tune::RecommendArgs {
                 max_ram: max_ram.as_deref(),
+                min_params: min_params.as_deref(),
                 all,
                 refresh_catalog,
             },
@@ -642,18 +723,58 @@ mod tests {
         match cli.command {
             Command::Recommend {
                 max_ram,
+                min_params,
                 device,
                 all,
                 refresh_catalog,
                 json,
             } => {
                 assert_eq!(max_ram.as_deref(), Some("4G"));
+                assert_eq!(min_params, None);
                 assert_eq!(device, super::tune::TuneDevice::Auto);
                 assert!(all);
                 assert!(!refresh_catalog);
                 assert!(json);
             }
             _ => panic!("expected the recommend subcommand"),
+        }
+    }
+
+    #[test]
+    fn min_params_and_numeric_arch_flags_parse_on_both_browsers() {
+        let cli = crate::Cli::try_parse_from(["attune", "recommend", "--min-params", "3B"])
+            .expect("recommend min-params");
+        match cli.command {
+            Command::Recommend { min_params, .. } => assert_eq!(min_params.as_deref(), Some("3B")),
+            _ => panic!("expected recommend"),
+        }
+        let cli = crate::Cli::try_parse_from([
+            "attune",
+            "tune",
+            "--params",
+            "7B",
+            "--layers",
+            "32",
+            "--kv-heads",
+            "8",
+            "--head-dim",
+            "128",
+            "--min-params",
+            "2B",
+        ])
+        .expect("tune geometry");
+        match cli.command {
+            Command::Tune {
+                layers,
+                kv_heads,
+                head_dim,
+                min_params,
+                ..
+            } => {
+                assert_eq!((layers, kv_heads, head_dim), (Some(32), Some(8), Some(128)));
+                assert_eq!(min_params.as_deref(), Some("2B"));
+            }
+            _ => panic!("expected tune"),
         }
     }
 

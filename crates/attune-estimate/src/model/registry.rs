@@ -315,6 +315,16 @@ pub const CACHED_FALLBACK: &str = "Using the cached model list (online catalog u
 /// Built-in catalog: the floor when there is no network and no usable cache.
 pub const SNAPSHOT: &str = include_str!("../../../../catalog/snapshot.json");
 
+/// The llama.cpp release the built-in catalog pins (`b12845`).
+///
+/// Parses the embedded snapshot so the tag cannot drift from the shipped
+/// catalog; `None` only if that snapshot is corrupt (a broken build).
+pub fn pinned_llama_tag() -> Option<String> {
+    parse_catalog(SNAPSHOT)
+        .ok()
+        .map(|catalog| catalog.llama_cpp.tag)
+}
+
 /// Which source a loaded catalog came from (shown to the user).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogOrigin {

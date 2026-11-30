@@ -307,7 +307,7 @@ impl RamFit {
     pub fn warning(&self) -> Option<String> {
         (!self.fits).then(|| {
             format!(
-                "OOM: need {:.0}GB, have {:.0}GB",
+                "OOM: need {:.0}GB, have {:.0}GB — close apps or pass --max-ram to pin the budget",
                 self.peak_bytes / 1e9,
                 self.avail_bytes / 1e9,
             )

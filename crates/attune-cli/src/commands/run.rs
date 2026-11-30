@@ -69,6 +69,7 @@ pub fn run(
             model: Some(model),
             params: None,
             arch: None,
+            arch_overrides: super::model::ArchOverrides::default(),
             quant,
             objective: "balanced",
             bandwidth_gbps: None,
@@ -90,6 +91,7 @@ pub fn run(
             calibrate: false,
             recommend: tune::RecommendArgs {
                 max_ram: None,
+                min_params: None,
                 all: false,
                 refresh_catalog: false,
             },

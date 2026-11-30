@@ -749,6 +749,7 @@ fn print_single(
     params: u64,
     weight_bytes: Option<u64>,
     ctx_note: Option<&str>,
+    ram_pinned: bool,
 ) {
     let bw_gbps = report.inputs.as_ref().map_or(0.0, |inputs| inputs.bw_gbps);
     let flops_gflops = report.inputs.as_ref().map_or(0.0, |inputs| inputs.gflops);
@@ -767,6 +768,7 @@ fn print_single(
         println!("Ctx:         {note}");
     }
     println!("Device:      {}", format_device(report));
+    println!("Engine:      {}", super::engine_label());
     println!(
         "Decode:      {:.1} tok/s ({} {})",
         report.decode_tps, report.model, report.quant,
@@ -820,7 +822,11 @@ fn print_single(
             fit.weight_bytes / 1e9,
             fit.kv_bytes / 1e9,
             fit.avail_bytes / 1e9,
-            super::free_now_label(),
+            if ram_pinned {
+                "(pinned budget)"
+            } else {
+                super::free_now_label()
+            },
             if fit.fits { "fits" } else { "OOM" },
         );
     }
@@ -862,6 +868,7 @@ fn print_table(
     if let Some(first) = reports.first() {
         println!("Device: {}", format_device(first));
     }
+    println!("Engine: {}", super::engine_label());
     println!("Prompt: {prompt_tokens} tok");
     if let Some(inputs) = reports.first().and_then(|report| report.inputs.as_ref()) {
         let peak = reports
@@ -935,6 +942,8 @@ pub fn run(
     spread_pct: Option<f64>,
     gflops: Option<f64>,
     arch: Option<&str>,
+    arch_overrides: super::model::ArchOverrides,
+    max_ram: Option<&str>,
     prompt_tokens: u64,
     gen_tokens: u64,
     ctx: Option<u32>,
@@ -958,7 +967,7 @@ pub fn run(
         weight_bytes,
         warnings: model_warnings,
         ..
-    } = resolve_model(model, params, arch, refresh_catalog, None)?;
+    } = resolve_model(model, params, arch, arch_overrides, refresh_catalog, None)?;
     // One resolver result feeds every config below, so multi-quant tables and
     // single reports cannot disagree on params, KV shape, context or warnings.
     // `provenance` is carried for tests/future reporting; it does not change
@@ -1015,6 +1024,12 @@ pub fn run(
         flops_gflops: compute.gflops,
         int8_gops,
     };
+    // A `--max-ram` budget is a deliberate pin; otherwise probe fresh, which
+    // is why the fit label says "(free now)".
+    let ram_avail_bytes = match max_ram {
+        Some(budget) => Some(super::recommend::parse_size(budget)?),
+        None => detect_available_ram_bytes(),
+    };
     let context = ReportContext {
         label: &label,
         params: params_count,
@@ -1029,7 +1044,7 @@ pub fn run(
         kv_per_token,
         hw,
         clock_ghz: compute.clock_ghz,
-        ram_avail_bytes: detect_available_ram_bytes(),
+        ram_avail_bytes,
         spread_pct: bandwidth.spread_pct,
         spread_method: &bandwidth.method,
     };
@@ -1124,6 +1139,7 @@ pub fn run(
             params_count,
             weight_bytes,
             ctx_note.as_deref(),
+            max_ram.is_some(),
         );
     } else {
         print_table(
@@ -1140,7 +1156,9 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::{resolve_catalog_name, ModelProvenance, KV_EXCLUDED_WARNING};
+    use super::super::model::{
+        resolve_catalog_name, ArchOverrides, ModelProvenance, KV_EXCLUDED_WARNING,
+    };
     use super::*;
 
     use attune_bench::bandwidth::{FullBandwidthResult, KernelStats, ReadResult};
@@ -1695,8 +1713,13 @@ mod tests {
     #[test]
     fn resolve_model_resolves_a_live_catalog_id() {
         let loaded = snapshot_catalog();
-        let resolved =
-            resolve_catalog_name(&loaded, "qwen3-4b-instruct-2507", None).expect("catalog model");
+        let resolved = resolve_catalog_name(
+            &loaded,
+            "qwen3-4b-instruct-2507",
+            ArchOverrides::default(),
+            None,
+        )
+        .expect("catalog model");
         assert_eq!(resolved.label, "qwen3-4b-instruct-2507");
         assert_eq!(resolved.params, 4_022_468_096);
         assert_eq!(resolved.arch.map(|arch| arch.name), Some("catalog"));
@@ -1715,7 +1738,8 @@ mod tests {
         assert!(loaded.catalog.find("llama-3.1-8b").is_err());
 
         let resolved =
-            resolve_catalog_name(&loaded, "Llama-3.1-8B", None).expect("built-in catalog model");
+            resolve_catalog_name(&loaded, "Llama-3.1-8B", ArchOverrides::default(), None)
+                .expect("built-in catalog model");
         assert_eq!(resolved.label, "llama-3.1-8b");
         assert_eq!(resolved.display, "meta/llama-3.1-8b");
         assert_eq!(resolved.params, 8_030_000_000);
@@ -1727,8 +1751,15 @@ mod tests {
 
     #[test]
     fn resolve_model_falls_back_to_params_and_arch() {
-        let resolved = resolve_model(None, Some("8.03B"), Some("llama-3.1-8b"), false, None)
-            .expect("explicit flags");
+        let resolved = resolve_model(
+            None,
+            Some("8.03B"),
+            Some("llama-3.1-8b"),
+            ArchOverrides::default(),
+            false,
+            None,
+        )
+        .expect("explicit flags");
         assert_eq!(resolved.label, "8.03B");
         assert_eq!(resolved.params, 8_030_000_000);
         assert_eq!(resolved.arch.map(|arch| arch.name), Some("llama-3.1-8b"));
@@ -1737,7 +1768,15 @@ mod tests {
         assert_eq!(resolved.provenance, ModelProvenance::Manual);
         assert!(resolved.warnings.is_empty());
 
-        let weights_only = resolve_model(None, Some("135M"), None, false, None).expect("no arch");
+        let weights_only = resolve_model(
+            None,
+            Some("135M"),
+            None,
+            ArchOverrides::default(),
+            false,
+            None,
+        )
+        .expect("no arch");
         assert_eq!(weights_only.params, 135_000_000);
         assert_eq!(weights_only.arch, None);
         assert_eq!(weights_only.kv_per_token, 0.0);
@@ -1749,9 +1788,17 @@ mod tests {
     fn resolve_model_paths_resolve_to_the_same_inputs() {
         let loaded = snapshot_catalog();
         let via_model =
-            resolve_catalog_name(&loaded, "llama-3.1-8b", None).expect("built-in catalog");
-        let via_flags = resolve_model(None, Some("8.03B"), Some("llama-3.1-8b"), false, None)
-            .expect("explicit flags");
+            resolve_catalog_name(&loaded, "Llama-3.1-8B", ArchOverrides::default(), None)
+                .expect("built-in catalog");
+        let via_flags = resolve_model(
+            None,
+            Some("8.03B"),
+            Some("llama-3.1-8b"),
+            ArchOverrides::default(),
+            false,
+            None,
+        )
+        .expect("explicit flags");
         assert_eq!(via_model.params, via_flags.params);
         assert_eq!(via_model.arch, via_flags.arch);
         assert_eq!(via_model.kv_per_token, via_flags.kv_per_token);
@@ -1760,8 +1807,8 @@ mod tests {
     #[test]
     fn resolve_model_unknown_name_lists_close_live_ids_and_escapes() {
         let loaded = snapshot_catalog();
-        let err =
-            resolve_catalog_name(&loaded, "4b-instruct", None).expect_err("unknown name must fail");
+        let err = resolve_catalog_name(&loaded, "4b-instruct", ArchOverrides::default(), None)
+            .expect_err("unknown name must fail");
         let message = err.to_string();
         assert!(message.contains("4b-instruct"), "message: {message}");
         assert!(
@@ -1798,7 +1845,15 @@ mod tests {
 
         let path = write_temp_gguf("moe-file", "qwen3-30b-a3b-q4km.gguf", &bytes);
         let name = path.to_str().expect("temp path is UTF-8");
-        let resolved = resolve_model(Some(name), None, None, false, None).expect("MoE GGUF file");
+        let resolved = resolve_model(
+            Some(name),
+            None,
+            None,
+            ArchOverrides::default(),
+            false,
+            None,
+        )
+        .expect("MoE GGUF file");
 
         assert_eq!(resolved.params, 30_532_122_624);
         assert_eq!(resolved.active_params, Some(3_353_032_704));
@@ -1815,8 +1870,15 @@ mod tests {
         let path = write_temp_gguf("probe", "local-model.gguf", &bytes);
         let name = path.to_str().expect("temp path is UTF-8");
 
-        let resolved =
-            resolve_model(Some(name), None, None, false, None).expect("GGUF file should resolve");
+        let resolved = resolve_model(
+            Some(name),
+            None,
+            None,
+            ArchOverrides::default(),
+            false,
+            None,
+        )
+        .expect("GGUF file should resolve");
         assert_eq!(resolved.label, name);
         assert_eq!(resolved.display, attune_profile::display_path(&path));
         assert_eq!(resolved.params, 8_200_000_000);
@@ -1840,6 +1902,44 @@ mod tests {
     }
 
     #[test]
+    fn explicit_geometry_fills_a_gguf_header_without_attention_keys() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        push_u32(&mut bytes, 3);
+        push_u64(&mut bytes, 0); // tensor_count
+        push_u64(&mut bytes, 3); // kv_count
+        push_key(&mut bytes, "general.architecture", TYPE_STRING);
+        push_string(&mut bytes, "llama");
+        push_arch_key(&mut bytes, "llama", "block_count", 12);
+        push_key(&mut bytes, "general.parameter_count", TYPE_UINT64);
+        push_u64(&mut bytes, 1_000_000_000);
+        let path = write_temp_gguf("manual-kv", "bare.gguf", &bytes);
+        let name = path.to_str().expect("temp path is UTF-8");
+
+        let resolved = resolve_model(
+            Some(name),
+            None,
+            None,
+            ArchOverrides {
+                n_layer: Some(12),
+                n_kv_heads: Some(4),
+                head_dim: Some(64),
+            },
+            false,
+            None,
+        )
+        .expect("overrides fill the missing shape");
+        let arch = resolved.arch.expect("manual arch");
+        assert_eq!((arch.n_layer, arch.n_kv_heads, arch.head_dim), (12, 4, 64));
+        assert_eq!(resolved.kv_per_token, 2.0 * 12.0 * 4.0 * 64.0 * 2.0);
+        assert!(!resolved
+            .warnings
+            .iter()
+            .any(|warning| warning == KV_EXCLUDED_WARNING));
+        cleanup_temp_gguf(&path);
+    }
+
+    #[test]
     fn resolve_model_gguf_context_length_is_the_ctx_default() {
         let mut bytes = fake_gguf("llama", 36, 4096, 32, Some(8), Some(8_200_000_000));
         // Bump kv_count (header offset 16) and append `llama.context_length`.
@@ -1849,7 +1949,15 @@ mod tests {
         let path = write_temp_gguf("ctxlen", "local-model.gguf", &bytes);
         let name = path.to_str().expect("temp path is UTF-8");
 
-        let resolved = resolve_model(Some(name), None, None, false, None).expect("GGUF resolves");
+        let resolved = resolve_model(
+            Some(name),
+            None,
+            None,
+            ArchOverrides::default(),
+            false,
+            None,
+        )
+        .expect("GGUF resolves");
         // The header maximum is kept for the report, but the default ctx caps
         // it at 4096; an explicit --ctx always wins.
         assert_eq!(resolved.ctx_default, Some(8_192));
@@ -1866,8 +1974,15 @@ mod tests {
         let path = write_temp_gguf("mismatch", "llama-3.1-8b.gguf", &bytes);
         let name = path.to_str().expect("temp path is UTF-8");
 
-        let resolved =
-            resolve_model(Some(name), None, None, false, None).expect("GGUF file should resolve");
+        let resolved = resolve_model(
+            Some(name),
+            None,
+            None,
+            ArchOverrides::default(),
+            false,
+            None,
+        )
+        .expect("GGUF file should resolve");
         assert_eq!(resolved.params, 8_030_000_000);
         assert_eq!(
             resolved
@@ -1895,8 +2010,15 @@ mod tests {
         let path = write_temp_gguf("corrupt", "bad.gguf", &bytes);
         let name = path.to_str().expect("temp path is UTF-8");
 
-        let err = resolve_model(Some(name), None, None, false, None)
-            .expect_err("corrupt header must fail");
+        let err = resolve_model(
+            Some(name),
+            None,
+            None,
+            ArchOverrides::default(),
+            false,
+            None,
+        )
+        .expect_err("corrupt header must fail");
         let message = err.to_string();
         assert!(message.contains("failed to probe"), "message: {message}");
         assert!(message.contains("magic"), "message: {message}");

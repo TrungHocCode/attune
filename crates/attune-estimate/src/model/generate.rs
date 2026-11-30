@@ -14,6 +14,8 @@ use crate::model::registry::{
 };
 use crate::{EstimateError, Quant};
 
+use super::moe_active_params_for_arch;
+
 /// `catalog/publishers.json`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct GenConfig {
@@ -282,6 +284,18 @@ pub fn select(config: &GenConfig, repos: &[ListedRepo]) -> Vec<SelectedModel> {
         })
         .filter(|model| !model.files.is_empty())
         .collect()
+}
+
+/// True when yesterday's header facts are safe to reuse without re-probing.
+///
+/// A catalog generated before the MoE fields existed has `active_params:
+/// None` even for a sparse model. Reusing it would pin that blind spot
+/// forever (the file revision has not changed), so a known MoE preset shape
+/// forces one fresh header probe. Dense entries and entries that already
+/// carry an active count stay on the cheap path.
+pub fn facts_are_reusable(model: &CatalogModel) -> bool {
+    model.active_params.is_some()
+        || moe_active_params_for_arch(&model.arch.to_arch(), model.params).is_none()
 }
 
 /// Build the catalog from resolved models; unusable ones are dropped.
@@ -582,6 +596,31 @@ mod tests {
         let text = serde_json::to_string(&dense).expect("serialize");
         assert!(!text.contains("active_params"), "{text}");
         assert!(!dense.models[0].is_moe());
+    }
+
+    #[test]
+    fn stale_moe_facts_are_not_reused_from_an_old_catalog() {
+        let mut moe = resolved(30_532_122_624, false, None);
+        if let Some(facts) = moe.facts.as_mut() {
+            facts.arch = CatalogArch {
+                n_layer: 48,
+                n_kv_heads: 4,
+                head_dim: 128,
+                kv_layers: None,
+            };
+        }
+        let moe = assemble(&config(), vec![moe], "x");
+        let mut stale = moe.models[0].clone();
+        assert_eq!(stale.active_params, None);
+        assert!(
+            !facts_are_reusable(&stale),
+            "a known MoE shape must re-probe"
+        );
+        stale.active_params = Some(3_353_032_704);
+        assert!(facts_are_reusable(&stale));
+
+        let dense = assemble(&config(), vec![resolved(8_190_735_360, false, None)], "x");
+        assert!(facts_are_reusable(&dense.models[0]));
     }
 
     #[test]
