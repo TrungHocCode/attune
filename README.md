@@ -63,7 +63,7 @@ attune recommend
 ```
 
 ```
-Machine: RAM 35.8 GB/s, 7.3 GB for models (free now) · catalog cached 2026-11-27 · GPU NVIDIA GeForce RTX 4050 Laptop GPU 5.8 GB
+Machine: RAM 35.8 GB/s, 7.3 GB for models (free now) · catalog cached 2026-11-27 · GPU NVIDIA GeForce RTX 4050 Laptop GPU 5.8 GB · llama.cpp b12845 (pinned)
 
   Model                      Quant    Download    RAM      Speed  First reply  Runs on        Fit
 ★ granite 4.0 1b             q4_k_m     1.0 GB   0.1 GB  134.6 tok/s        0.1 s  GPU            ✅
@@ -77,6 +77,9 @@ Next: attune run granite-4.0-1b
 without a GPU, the `Runs on` column says `CPU`, and speeds are about 4–5× lower for
 models that would fit on a GPU. The RAM figure is probed fresh each run, hence the
 `(free now)` label.
+
+`attune recommend` is the canonical way to browse the catalog; `attune tune` with no
+`--model` runs the same ranking (its help says so too).
 
 
 **3. Run it and chat:**
@@ -99,7 +102,9 @@ The same server works with any OpenAI-compatible app:
 
 Predictions are uncalibrated (about ±25%; within ±10% decode on the reference machine).
 `attune recommend --max-ram 4G` plans against a RAM budget instead of the RAM free right now,
-and `--all` lists every model and quant.
+and `--all` lists every model and quant. `--min-params 3B` prunes smaller tiers before the
+stars are assigned: the ranking is honest about file size, so parameter count is the
+documented quality floor rather than an invented score.
 
 ### CPU or GPU
 
@@ -155,6 +160,7 @@ attune estimate --model smollm2-135m --quant q4_k_m   # predict before running
 attune tune --model smollm2-135m --objective throughput  # rank configs
 attune tune --model smollm2-135m --save profile.json     # export best profile
 attune tune --model qwen3-8b --device gpu                # GPU / GPU+CPU split configs only
+attune tune --params 7B --layers 32 --kv-heads 8 --head-dim 128  # manual KV geometry
 attune recommend --max-ram 4G --all                    # every model under a 4 GB budget
 attune setup --yes                                      # install the pinned llama.cpp build (+ Vulkan GPU build when a GPU is found)
 attune serve --profile profile.json                     # serve a profile (file path or saved name)
