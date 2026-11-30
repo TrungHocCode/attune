@@ -557,17 +557,16 @@ where
     })?;
 
     let cached = read_cache(cache_path).filter(|cached| cached.name.eq_ignore_ascii_case(hf_id));
-    if !refresh {
-        if let Some(cached) = cached.as_ref() {
-            if cache_is_fresh(cached.fetched_at_unix, now_unix) {
-                return Ok(resolved_from(
-                    &cached.name,
-                    &cached.entry,
-                    ConfigSource::Cache,
-                    vec![],
-                ));
-            }
-        }
+    if !refresh
+        && let Some(cached) = cached.as_ref()
+        && cache_is_fresh(cached.fetched_at_unix, now_unix)
+    {
+        return Ok(resolved_from(
+            &cached.name,
+            &cached.entry,
+            ConfigSource::Cache,
+            vec![],
+        ));
     }
 
     match fetch(hf_id) {
@@ -1002,12 +1001,28 @@ mod tests {
 
     #[test]
     fn hf_config_cache_lives_in_home() {
+        const CHILD_HOME: &str = "ATTUNE_TEST_HF_CACHE_HOME";
+        if let Some(expected) = std::env::var_os(CHILD_HOME).map(PathBuf::from) {
+            assert_eq!(cache_path(), expected.join(CACHE_FILE));
+            return;
+        }
         let home = std::env::temp_dir().join(format!("attune-hfhome-{}", std::process::id()));
-        std::env::set_var("ATTUNE_HOME", &home);
-        let path = cache_path();
-        std::env::remove_var("ATTUNE_HOME");
-        assert_eq!(path, home.join(CACHE_FILE));
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "model::fetch::tests::hf_config_cache_lives_in_home",
+            ])
+            .env(CHILD_HOME, &home)
+            .env(attune_fetch::ENV_HOME, &home)
+            .output()
+            .expect("test the cache path in a child");
         let _ = std::fs::remove_dir_all(&home);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn temp_cache(tag: &str) -> PathBuf {

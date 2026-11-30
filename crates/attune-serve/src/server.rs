@@ -192,7 +192,7 @@ impl Proxy {
     /// The weak reference matters: a strong clone captured by the global ctrlc
     /// handler would keep the listener open after [`Proxy::run`] returns, so
     /// the socket would never close.
-    pub fn unblocker(&self) -> impl Fn() + Send + 'static {
+    pub fn unblocker(&self) -> impl Fn() + Send + 'static + use<> {
         let server = Arc::downgrade(&self.server);
         move || {
             if let Some(server) = server.upgrade() {
@@ -208,7 +208,8 @@ impl Proxy {
     /// `llama-server` is killed and reaped.
     pub fn run(self, shutdown: &ShutdownSignal) -> Result<(), ServeError> {
         while !shutdown.is_requested() {
-            match self.server.recv_timeout(ACCEPT_POLL) {
+            let request = self.server.recv_timeout(ACCEPT_POLL);
+            match request {
                 Ok(Some(request)) => {
                     let state = Arc::clone(&self.state);
                     let spawned = std::thread::Builder::new()
@@ -877,7 +878,8 @@ mod tests {
             let thread_authorizations = Arc::clone(&authorizations);
             let handle = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
-                    match server.recv_timeout(Duration::from_millis(20)) {
+                    let request = server.recv_timeout(Duration::from_millis(20));
+                    match request {
                         Ok(Some(request)) => {
                             let value = request
                                 .headers()

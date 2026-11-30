@@ -588,44 +588,46 @@ fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, Esti
     let loop_start = narrow("loop.start", lookup("loop.start"))?;
     let loop_end = narrow("loop.end", lookup("loop.end"))?;
     let loop_count = narrow("loop.count", lookup("loop.count"))?;
-    if let (Some(start), Some(end), Some(passes)) = (loop_start, loop_end, loop_count) {
-        if passes >= 2 && start < end && end <= block_count {
-            let (start, end) = (start as usize, end as usize);
-            let base = kv_layers.unwrap_or(KvLayerMix {
-                full: block_count,
-                sliding: 0,
-                conv: 0,
-                loops: None,
-            });
-            let core = layer_kinds
-                .as_ref()
-                .filter(|kinds| kinds.len() == block_count as usize)
-                .map_or((end - start, 0, 0), |kinds| {
-                    let mut counts = (0, 0, 0);
-                    for kind in &kinds[start..end] {
-                        match kind {
-                            LayerKind::Full => counts.0 += 1,
-                            LayerKind::Sliding => counts.1 += 1,
-                            LayerKind::Conv => counts.2 += 1,
-                        }
+    if let (Some(start), Some(end), Some(passes)) = (loop_start, loop_end, loop_count)
+        && passes >= 2
+        && start < end
+        && end <= block_count
+    {
+        let (start, end) = (start as usize, end as usize);
+        let base = kv_layers.unwrap_or(KvLayerMix {
+            full: block_count,
+            sliding: 0,
+            conv: 0,
+            loops: None,
+        });
+        let core = layer_kinds
+            .as_ref()
+            .filter(|kinds| kinds.len() == block_count as usize)
+            .map_or((end - start, 0, 0), |kinds| {
+                let mut counts = (0, 0, 0);
+                for kind in &kinds[start..end] {
+                    match kind {
+                        LayerKind::Full => counts.0 += 1,
+                        LayerKind::Sliding => counts.1 += 1,
+                        LayerKind::Conv => counts.2 += 1,
                     }
-                    counts
-                });
-            if let (Ok(full), Ok(sliding), Ok(conv)) = (
-                u32::try_from(core.0),
-                u32::try_from(core.1),
-                u32::try_from(core.2),
-            ) {
-                kv_layers = Some(KvLayerMix {
-                    loops: Some(KvLoop {
-                        passes,
-                        full,
-                        sliding,
-                        conv,
-                    }),
-                    ..base
-                });
-            }
+                }
+                counts
+            });
+        if let (Ok(full), Ok(sliding), Ok(conv)) = (
+            u32::try_from(core.0),
+            u32::try_from(core.1),
+            u32::try_from(core.2),
+        ) {
+            kv_layers = Some(KvLayerMix {
+                loops: Some(KvLoop {
+                    passes,
+                    full,
+                    sliding,
+                    conv,
+                }),
+                ..base
+            });
         }
     }
 

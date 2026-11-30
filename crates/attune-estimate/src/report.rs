@@ -481,11 +481,11 @@ impl EstimateReport {
             self.decode_tps_lo = Some(lo);
             self.decode_tps_hi = Some(hi);
         }
-        if let Some(prefill) = self.prefill_ms_ttft {
-            if let Some((lo, hi)) = interval(prefill, spread_pct) {
-                self.prefill_ms_lo = Some(lo);
-                self.prefill_ms_hi = Some(hi);
-            }
+        if let Some(prefill) = self.prefill_ms_ttft
+            && let Some((lo, hi)) = interval(prefill, spread_pct)
+        {
+            self.prefill_ms_lo = Some(lo);
+            self.prefill_ms_hi = Some(hi);
         }
         self
     }

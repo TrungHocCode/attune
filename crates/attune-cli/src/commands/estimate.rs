@@ -319,14 +319,14 @@ fn build_report(ctx: &ReportContext<'_>, quant: Quant) -> Result<EstimateReport,
 
     // Weights + KV must fit in RAM before tok/s means anything. Sizing lives
     // in `attune-estimate`; the CLI only supplies the detected available RAM.
-    if let Some(avail_bytes) = ctx.ram_avail_bytes {
-        if let Some(ram_fit) = RamFit::new(
+    if let Some(avail_bytes) = ctx.ram_avail_bytes
+        && let Some(ram_fit) = RamFit::new(
             weight_bytes,
             ctx.kv_per_token * f64::from(ctx.ctx),
             avail_bytes,
-        ) {
-            report = report.with_ram_fit(ram_fit);
-        }
+        )
+    {
+        report = report.with_ram_fit(ram_fit);
     }
 
     let mut report = match ctx.spread_pct {
@@ -523,10 +523,10 @@ fn build_gpu_report(
         f64::from(gpu_layers.min(offload_layers(n_layers))) / f64::from(offload_layers(n_layers));
     let host_weight_bytes = weight_bytes * (1.0 - GPU_RESIDENT_WEIGHT_FRACTION * frac);
     let host_kv_bytes = kv_total_bytes * (1.0 - frac);
-    if let Some(avail_bytes) = ctx.ram_avail_bytes {
-        if let Some(ram_fit) = RamFit::new(host_weight_bytes, host_kv_bytes, avail_bytes) {
-            report = report.with_ram_fit(ram_fit);
-        }
+    if let Some(avail_bytes) = ctx.ram_avail_bytes
+        && let Some(ram_fit) = RamFit::new(host_weight_bytes, host_kv_bytes, avail_bytes)
+    {
+        report = report.with_ram_fit(ram_fit);
     }
     let source = if measured_compute.is_some_and(|bytes| bytes.is_finite() && bytes > 0.0) {
         ComputeBufferSource::Measured
@@ -789,16 +789,16 @@ fn print_single(
         println!("Decode range: {lo:.1} - {hi:.1} tok/s ({level} confidence)");
     }
     println!("TTFT:        {prefill_ms_ttft:.1} ms (prefill {prompt_tokens} tok)");
-    if let Some(calibration) = report.calibration.as_ref() {
-        if let (Some(measured), Some(calibrated)) = (
+    if let Some(calibration) = report.calibration.as_ref()
+        && let (Some(measured), Some(calibrated)) = (
             calibration.measured_ttft_ms,
             calibration.calibrated_prefill_ms_ttft,
-        ) {
-            println!(
-                "Calibrated TTFT: {:.1} ms (eta={:.3}, calibrated; measured {:.1} ms)",
-                calibrated, calibration.inputs.eta_comp, measured,
-            );
-        }
+        )
+    {
+        println!(
+            "Calibrated TTFT: {:.1} ms (eta={:.3}, calibrated; measured {:.1} ms)",
+            calibrated, calibration.inputs.eta_comp, measured,
+        );
     }
     if let (Some(lo), Some(hi)) = (report.prefill_ms_lo, report.prefill_ms_hi) {
         println!("TTFT range:  {lo:.1} - {hi:.1} ms");

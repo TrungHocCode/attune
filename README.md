@@ -221,7 +221,7 @@ cargo run -p attune-cli -- detect
 
 The workspace is split into focused crates (`attune-hal`, `attune-bench`,
 …). See [AGENTS.md](AGENTS.md) for agent rules and architecture constraints.
-Minimum supported Rust is stable (edition 2021, no nightly features).
+Attune uses stable Rust with edition 2024.
 
 ## Contributing
 

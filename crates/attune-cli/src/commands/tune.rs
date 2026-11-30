@@ -923,10 +923,10 @@ fn render_table(
         out,
         "TTFT: prefill of {PROMPT_TOKENS} prompt tokens. KV is the cache type; with Arch unknown the estimate omits KV traffic."
     );
-    if verbose {
-        if let Some(gpu) = gpu.filter(|_| report.configs.iter().any(|r| r.device == Device::Gpu)) {
-            push_vram_margins(&mut out, report, resolution, gpu, n_layers, shown);
-        }
+    if verbose
+        && let Some(gpu) = gpu.filter(|_| report.configs.iter().any(|r| r.device == Device::Gpu))
+    {
+        push_vram_margins(&mut out, report, resolution, gpu, n_layers, shown);
     }
     let _ = writeln!(out);
     if show_verify {
@@ -1344,10 +1344,10 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
     let explicit_gflops = gflops.is_some();
     // Fail fast on unusable overrides before starting either probe.
     for (name, value) in [("--bandwidth-gbps", bandwidth_gbps), ("--gflops", gflops)] {
-        if let Some(value) = value {
-            if !value.is_finite() || value <= 0.0 {
-                return Err(anyhow!("{name} must be a finite number > 0"));
-            }
+        if let Some(value) = value
+            && (!value.is_finite() || value <= 0.0)
+        {
+            return Err(anyhow!("{name} must be a finite number > 0"));
         }
     }
 
@@ -1424,12 +1424,12 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
             }
         },
         Device::Auto => {
-            if plan.is_none() {
-                if let Some(name) = unknown_bandwidth.as_deref() {
-                    gpu_note = Some(format!(
+            if plan.is_none()
+                && let Some(name) = unknown_bandwidth.as_deref()
+            {
+                gpu_note = Some(format!(
                         "GPU {name}: bandwidth unknown, CPU only (run `attune bench --model <file> --device gpu` to calibrate)"
                     ));
-                }
             }
             plan
         }
@@ -1472,25 +1472,25 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
     // every candidate, plan against total RAM instead and say so loudly rather
     // than returning an empty table. A `--max-ram` budget is a deliberate pin,
     // so it never falls back to total RAM.
-    if kept.is_empty() && max_ram.is_none() {
-        if let Some(total) =
+    if kept.is_empty()
+        && max_ram.is_none()
+        && let Some(total) =
             total_bytes.filter(|total| avail_bytes.is_none_or(|avail| *total > avail))
-        {
-            let (fallback_kept, fallback_pruned) = prune(
-                &grid,
-                &model,
-                total,
-                PROMPT_TOKENS,
-                GEN_TOKENS,
-                physical_cores,
-                max_configs,
-            );
-            if !fallback_kept.is_empty() {
-                kept = fallback_kept;
-                pruned = fallback_pruned;
-                effective_avail = Some(total);
-                total_ram_fallback = true;
-            }
+    {
+        let (fallback_kept, fallback_pruned) = prune(
+            &grid,
+            &model,
+            total,
+            PROMPT_TOKENS,
+            GEN_TOKENS,
+            physical_cores,
+            max_configs,
+        );
+        if !fallback_kept.is_empty() {
+            kept = fallback_kept;
+            pruned = fallback_pruned;
+            effective_avail = Some(total);
+            total_ram_fallback = true;
         }
     }
     if kept.is_empty() {
@@ -1665,15 +1665,15 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
 
     if json {
         let mut value = serde_json::to_value(&report)?;
-        if let Some(profile) = &profile {
-            if let Some(object) = value.as_object_mut() {
-                object.insert("profile".to_string(), serde_json::to_value(profile)?);
-                if let Some(path) = save {
-                    object.insert(
-                        "profile_path".to_string(),
-                        serde_json::Value::String(path.display().to_string()),
-                    );
-                }
+        if let Some(profile) = &profile
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("profile".to_string(), serde_json::to_value(profile)?);
+            if let Some(path) = save {
+                object.insert(
+                    "profile_path".to_string(),
+                    serde_json::Value::String(path.display().to_string()),
+                );
             }
         }
         println!("{}", serde_json::to_string_pretty(&value)?);

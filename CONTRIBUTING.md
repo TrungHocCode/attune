@@ -72,7 +72,7 @@ Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
 - New code goes into the correct crate (`attune-hal`, `attune-bench`,
   `attune-estimate`, `attune-tune`, `attune-profile`, `attune-backend`,
   `attune-serve`, `attune-cli`). The CLI stays thin.
-- Rust stable, edition 2021. Libraries use `thiserror`, CLI uses `anyhow`.
+- Rust stable, edition 2024. Libraries use `thiserror`, CLI uses `anyhow`.
   No `.unwrap()` in non-test code.
 - Linux (x86-64) + Windows (x86-64) must compile. Gate platform code with
   `#[cfg(target_os = ...)]`.

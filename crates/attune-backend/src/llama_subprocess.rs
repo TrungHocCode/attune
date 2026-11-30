@@ -742,7 +742,8 @@ pub fn health_wait(url: &str, deadline: Duration) -> Result<Duration, BackendErr
         match agent.get(url).call() {
             Ok(mut response) => {
                 let status = response.status().as_u16();
-                match response.body_mut().read_to_string() {
+                let body = response.body_mut().read_to_string();
+                match body {
                     Ok(body) if (200..300).contains(&status) => {
                         if health_is_ok(status, &body) {
                             return Ok(started.elapsed());

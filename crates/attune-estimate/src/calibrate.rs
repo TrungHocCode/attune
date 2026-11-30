@@ -256,12 +256,12 @@ impl BenchCalibration {
         };
 
         let mut warnings = Vec::new();
-        if let Some(bench_quant) = bench_quant {
-            if bench_quant != estimate_quant {
-                warnings.push(format!(
-                    "eta from {bench_quant} applied to {estimate_quant}"
-                ));
-            }
+        if let Some(bench_quant) = bench_quant
+            && bench_quant != estimate_quant
+        {
+            warnings.push(format!(
+                "eta from {bench_quant} applied to {estimate_quant}"
+            ));
         }
         if self.bench_prompt_tokens != estimate_prompt_tokens {
             warnings.push(format!(

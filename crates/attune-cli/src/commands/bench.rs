@@ -508,11 +508,11 @@ fn write_json_value(path: &Path, value: &serde_json::Value) -> Result<()> {
             path.display()
         ));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create directory {}", parent.display()))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
     std::fs::write(path, pretty)
         .with_context(|| format!("failed to save report to {}", path.display()))?;
@@ -538,13 +538,13 @@ fn bandwidth_value(
             "reps": r.reps,
         }),
     };
-    if let (Some(obj), Some(flops)) = (value.as_object_mut(), flops.as_ref()) {
-        if let BandwidthReport::Full(_) = bandwidth {
-            obj.insert(
-                "flops".to_string(),
-                serde_json::to_value(flops).expect("FlopsResult serialises"),
-            );
-        }
+    if let (Some(obj), Some(flops)) = (value.as_object_mut(), flops.as_ref())
+        && let BandwidthReport::Full(_) = bandwidth
+    {
+        obj.insert(
+            "flops".to_string(),
+            serde_json::to_value(flops).expect("FlopsResult serialises"),
+        );
     }
     Some(value)
 }

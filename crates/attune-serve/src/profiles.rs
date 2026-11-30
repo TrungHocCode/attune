@@ -99,44 +99,6 @@ pub fn record_measured(path: &Path, measured: &MeasuredPerformance) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-    use std::sync::{Mutex, MutexGuard};
-
-    /// `ATTUNE_HOME` is process-wide; one test plus a lock keeps it from
-    /// racing tests in this binary.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock() -> MutexGuard<'static, ()> {
-        ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    struct HomeGuard {
-        previous: Option<std::ffi::OsString>,
-        root: PathBuf,
-    }
-
-    impl HomeGuard {
-        fn set(root: &Path) -> Self {
-            let previous = std::env::var_os(attune_fetch::ENV_HOME);
-            std::env::set_var(attune_fetch::ENV_HOME, root);
-            Self {
-                previous,
-                root: root.to_path_buf(),
-            }
-        }
-    }
-
-    impl Drop for HomeGuard {
-        fn drop(&mut self) {
-            match self.previous.take() {
-                Some(value) => std::env::set_var(attune_fetch::ENV_HOME, value),
-                None => std::env::remove_var(attune_fetch::ENV_HOME),
-            }
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
 
     #[test]
     fn record_measured_is_additive_and_keeps_unknown_keys() {
@@ -195,11 +157,28 @@ mod tests {
 
     #[test]
     fn profiles_resolve_by_path_and_name() {
-        let _lock = lock();
-        let root = std::env::temp_dir().join(format!("attune-profiles-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create temp home");
-        let _guard = HomeGuard::set(&root);
+        const CHILD_HOME: &str = "ATTUNE_TEST_PROFILES_HOME";
+        let Some(root) = std::env::var_os(CHILD_HOME).map(PathBuf::from) else {
+            let root = std::env::temp_dir().join(format!("attune-profiles-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "profiles::tests::profiles_resolve_by_path_and_name",
+                ])
+                .env(CHILD_HOME, &root)
+                .env(attune_fetch::ENV_HOME, &root)
+                .output()
+                .expect("test profile discovery in a child");
+            let _ = std::fs::remove_dir_all(&root);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
 
         let dir = profiles_dir().expect("profiles dir");
         assert_eq!(dir, root.join("profiles"));

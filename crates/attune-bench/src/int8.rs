@@ -209,7 +209,7 @@ fn scalar(a: &[u8], b: &[i8], inner_iters: usize) -> i32 {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! x86_kernel {
-    ($name:ident, $features:literal, |$acc:ident, $va:ident, $vb:ident| $step:expr) => {
+    ($name:ident, $features:literal, |$acc:ident, $va:ident, $vb:ident| $step:expr_2021) => {
         #[target_feature(enable = $features)]
         unsafe fn $name(a: &[u8], b: &[i8], inner_iters: usize) -> i32 {
             #[cfg(target_arch = "x86")]
@@ -221,10 +221,14 @@ macro_rules! x86_kernel {
             let (pa, pb) = (a.as_ptr(), b.as_ptr());
             for _ in 0..inner_iters {
                 for g in 0..GROUPS {
-                    let ld_a =
-                        |i: usize| _mm256_loadu_si256(pa.add(g * 64 + i * 32) as *const __m256i);
-                    let ld_b =
-                        |j: usize| _mm256_loadu_si256(pb.add(g * 128 + j * 32) as *const __m256i);
+                    // SAFETY: The caller supplies GROUPS full tiles. Each group has
+                    // two 32-byte chunks of a and four 32-byte chunks of b.
+                    let ld_a = |i: usize| unsafe {
+                        _mm256_loadu_si256(pa.add(g * 64 + i * 32) as *const __m256i)
+                    };
+                    let ld_b = |j: usize| unsafe {
+                        _mm256_loadu_si256(pb.add(g * 128 + j * 32) as *const __m256i)
+                    };
                     let vas = [ld_a(0), ld_a(1)];
                     let vbs = [ld_b(0), ld_b(1), ld_b(2), ld_b(3)];
                     for (row, $va) in accs.iter_mut().zip(vas) {
@@ -239,7 +243,8 @@ macro_rules! x86_kernel {
                 total = _mm256_add_epi32(total, *acc);
             }
             let mut lanes = [0_i32; 8];
-            _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, total);
+            // SAFETY: Eight i32 lanes provide all 32 bytes for an unaligned store.
+            unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, total) };
             lanes.iter().fold(0_i32, |s, v| s.wrapping_add(*v))
         }
     };

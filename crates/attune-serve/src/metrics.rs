@@ -161,14 +161,14 @@ impl Drop for Tracker<'_> {
             sample.total
         };
         // Skip rate stats when there is nothing to divide by.
-        if let Some(tokens) = sample.tokens.filter(|&tokens| tokens > 0) {
-            if !decode.is_zero() {
-                push(&mut inner.tok_s, tokens as f64 / decode.as_secs_f64());
-                push(
-                    &mut inner.tpot_ms,
-                    decode.as_secs_f64() * 1e3 / tokens as f64,
-                );
-            }
+        if let Some(tokens) = sample.tokens.filter(|&tokens| tokens > 0)
+            && !decode.is_zero()
+        {
+            push(&mut inner.tok_s, tokens as f64 / decode.as_secs_f64());
+            push(
+                &mut inner.tpot_ms,
+                decode.as_secs_f64() * 1e3 / tokens as f64,
+            );
         }
     }
 }

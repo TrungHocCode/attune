@@ -295,11 +295,12 @@ impl Accumulator {
         self.ram_peak_bytes = self.ram_peak_bytes.max(sample.ram_bytes);
         self.cpu_sum += cpu;
         self.cpu_peak_pct = self.cpu_peak_pct.max(cpu);
-        if let Some(w) = watts {
-            if w.is_finite() && w > 0.0 {
-                self.watts_sum += w;
-                self.watts_samples += 1;
-            }
+        if let Some(w) = watts
+            && w.is_finite()
+            && w > 0.0
+        {
+            self.watts_sum += w;
+            self.watts_samples += 1;
         }
     }
 

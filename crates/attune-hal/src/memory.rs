@@ -212,14 +212,14 @@ fn select_speed_mts(configured: u64, rated: u64) -> u64 {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_speed_channels(s: &str) -> (u64, u32) {
     let fields: Vec<&str> = s.trim().split('|').map(str::trim).collect();
-    if let [rated, configured, count] = fields[..] {
-        if let (Ok(r), Ok(c), Ok(n)) = (
+    if let [rated, configured, count] = fields[..]
+        && let (Ok(r), Ok(c), Ok(n)) = (
             rated.parse::<u64>(),
             configured.parse::<u64>(),
             count.parse::<u32>(),
-        ) {
-            return (select_speed_mts(c, r), n);
-        }
+        )
+    {
+        return (select_speed_mts(c, r), n);
     }
     (0, 0)
 }
