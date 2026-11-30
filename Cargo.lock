@@ -3345,7 +3345,7 @@ dependencies = [
 [[package]]
 name = "uicraft"
 version = "0.1.0"
-source = "git+https://github.com/Nghiathan13/uicraft?tag=v0.1.0#7510b482bbcb97aff098e1903b8942bdb92b7f86"
+source = "git+https://github.com/Nghiathan13/uicraft?rev=7510b482bbcb97aff098e1903b8942bdb92b7f86#7510b482bbcb97aff098e1903b8942bdb92b7f86"
 dependencies = [
  "uicraft-agent",
  "uicraft-behaviors",
@@ -3356,7 +3356,7 @@ dependencies = [
 [[package]]
 name = "uicraft-agent"
 version = "0.1.0"
-source = "git+https://github.com/Nghiathan13/uicraft?tag=v0.1.0#7510b482bbcb97aff098e1903b8942bdb92b7f86"
+source = "git+https://github.com/Nghiathan13/uicraft?rev=7510b482bbcb97aff098e1903b8942bdb92b7f86#7510b482bbcb97aff098e1903b8942bdb92b7f86"
 dependencies = [
  "serde",
  "serde_json",
@@ -3366,12 +3366,12 @@ dependencies = [
 [[package]]
 name = "uicraft-behaviors"
 version = "0.1.0"
-source = "git+https://github.com/Nghiathan13/uicraft?tag=v0.1.0#7510b482bbcb97aff098e1903b8942bdb92b7f86"
+source = "git+https://github.com/Nghiathan13/uicraft?rev=7510b482bbcb97aff098e1903b8942bdb92b7f86#7510b482bbcb97aff098e1903b8942bdb92b7f86"
 
 [[package]]
 name = "uicraft-primitives"
 version = "0.1.0"
-source = "git+https://github.com/Nghiathan13/uicraft?tag=v0.1.0#7510b482bbcb97aff098e1903b8942bdb92b7f86"
+source = "git+https://github.com/Nghiathan13/uicraft?rev=7510b482bbcb97aff098e1903b8942bdb92b7f86#7510b482bbcb97aff098e1903b8942bdb92b7f86"
 dependencies = [
  "uicraft-behaviors",
 ]
@@ -3379,7 +3379,7 @@ dependencies = [
 [[package]]
 name = "uicraft-runtime"
 version = "0.1.0"
-source = "git+https://github.com/Nghiathan13/uicraft?tag=v0.1.0#7510b482bbcb97aff098e1903b8942bdb92b7f86"
+source = "git+https://github.com/Nghiathan13/uicraft?rev=7510b482bbcb97aff098e1903b8942bdb92b7f86#7510b482bbcb97aff098e1903b8942bdb92b7f86"
 dependencies = [
  "accesskit",
  "accesskit_winit",
