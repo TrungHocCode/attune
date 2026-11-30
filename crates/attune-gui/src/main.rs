@@ -2230,6 +2230,48 @@ mod tests {
     }
 
     #[test]
+    fn models_table_stays_put_when_an_inspector_row_grows() {
+        use crate::models_view::{ID_MODELS_FILE_LIST, ID_MODELS_GRID};
+
+        let mut app = AttuneGuiApp::new();
+        app.set_active_tab(Tab::Models);
+        let viewport = Size {
+            width: 1044.0,
+            height: 680.0,
+        };
+        app.layout(viewport);
+
+        let table_top = app.tree.bounds_of(ID_MODELS_GRID).expect("table bounds").y;
+        let tree = app.semantics().expect("semantics");
+        let inspector_row = tree
+            .find(ID_MODELS_FILE_LIST)
+            .expect("file inspector")
+            .children[0];
+        let bounds = app
+            .tree
+            .bounds_of(inspector_row)
+            .expect("inspector row bounds");
+        // Simulate the measured height of a long, wrapped inspector value.
+        app.tree.update_part_layout(
+            inspector_row,
+            taffy::Style {
+                size: taffy::Size {
+                    width: taffy::Dimension::length(bounds.width as f32),
+                    height: taffy::Dimension::length(bounds.height as f32 + 128.0),
+                },
+                ..Default::default()
+            },
+        );
+        app.tree.compute_layout(viewport);
+
+        let current_top = app.tree.bounds_of(ID_MODELS_GRID).expect("table bounds").y;
+        assert!(
+            (table_top - current_top).abs() < 0.01,
+            "table top moved from {table_top} to {current_top}"
+        );
+    }
+
+    #[test]
     fn models_text_anchors_move_one_pixel_when_resizing_either_edge() {
         use crate::models_view::{ID_MODELS_GRID, ID_MODELS_ROW_BASE};
 

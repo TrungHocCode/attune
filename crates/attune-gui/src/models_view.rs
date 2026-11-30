@@ -632,6 +632,8 @@ impl ModelsState {
                     summary.clone(),
                 ))
                 .layout(taffy::Style {
+                    // Keep the table anchored when the inspector below needs extra lines.
+                    flex_shrink: 0.0,
                     size: taffy::Size {
                         width: taffy::Dimension::length(content_w),
                         height: taffy::Dimension::length(18.0),
