@@ -1,6 +1,7 @@
 //! Models tab: catalog recommendation `DataGrid`, filters, and selected-model inspector.
 
 use std::cmp::Ordering;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use attune_estimate::model::registry::{Catalog, CatalogFile, CatalogModel, load_catalog};
@@ -8,10 +9,12 @@ use attune_estimate::{GPU_DECODE_EFFICIENCY, HwInputs, gpu_bandwidth_gbps};
 use attune_hal::HardwareInfo;
 use attune_tune::recommend::{RecommendOptions, RecommendRow, Verdict, recommend};
 use attune_tune::{Device, GpuTarget};
+use uicraft::behaviors::DragBehavior;
 use uicraft::prelude::*;
 
 use crate::ui::data_grid::{
     DataGridCellOverflow, data_grid_cell_part, data_grid_column_header_part,
+    data_grid_sortable_column_header_parts, paint_data_grid_dividers,
 };
 use crate::ui::description_list::{
     DescriptionListRows, DescriptionOverflow, description_list_container_part,
@@ -35,7 +38,12 @@ pub const ID_MODELS_SUMMARY: NodeId = NodeId(508);
 
 pub const ID_MODELS_GRID: NodeId = NodeId(520);
 pub const ID_MODELS_GRID_HDR: NodeId = NodeId(521);
+const ID_MODELS_GRID_CLIP_END: NodeId = NodeId(522);
+const ID_MODELS_GRID_HDR_CLIP_END: NodeId = NodeId(523);
+const ID_MODELS_GRID_CONTAINER: NodeId = NodeId(524);
+pub const ID_MODELS_SCROLLBAR: NodeId = NodeId(525);
 const ID_MODELS_COL_BASE: u64 = 530;
+const ID_MODELS_COL_HEADER_BASE: u64 = 540;
 
 const ID_MODELS_DETAIL_ROW: NodeId = NodeId(560);
 const ID_MODELS_META_COL: NodeId = NodeId(561);
@@ -58,6 +66,8 @@ const GEN_TOKENS: u64 = 128;
 const GPU_PREFILL_TFLOPS: f64 = 15.0;
 const DEFAULT_RAM_BW_GBPS: f64 = 25.0;
 const ROW_HEIGHT: f32 = 32.0;
+const SCROLLBAR_INSET: f64 = 8.0;
+const SCROLLBAR_MIN_THUMB: f64 = 24.0;
 
 const COL_SPECS: [(&str, f64); 9] = [
     ("Model", 212.0),
@@ -86,6 +96,9 @@ pub struct ModelsState {
     pub all_quants_toggle: ToggleButton,
     pub grid: DataGrid,
     grid_body_height: f64,
+    scrollbar_drag: DragBehavior,
+    scrollbar_grab_offset: f64,
+    scrollbar_focused: bool,
     device_seg_focused: bool,
     grid_focused: bool,
 }
@@ -138,6 +151,9 @@ impl ModelsState {
                 SelectionMode::Single,
             ),
             grid_body_height: 224.0,
+            scrollbar_drag: DragBehavior::new(),
+            scrollbar_grab_offset: 0.0,
+            scrollbar_focused: false,
             device_seg_focused: false,
             grid_focused: false,
         };
@@ -233,6 +249,14 @@ impl ModelsState {
         self.all_rows.get(row_idx)
     }
 
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn measured_bandwidth(&self) -> Option<f64> {
+        self.measured_bw_gbps
+    }
+
     #[cfg(test)]
     pub fn visible_count(&self) -> usize {
         self.visible_indices.len()
@@ -247,14 +271,26 @@ impl ModelsState {
         self.search.is_focused()
     }
 
-    pub fn focus_stops(&self) -> [NodeId; 5] {
+    pub fn focus_stops(&self) -> impl Iterator<Item = NodeId> + '_ {
         [
             ID_MODELS_SEARCH,
             self.device_seg.selected_id().unwrap_or(ID_MODELS_DEV_AUTO),
             ID_MODELS_FITS_ONLY,
             ID_MODELS_ALL_QUANTS,
-            ID_MODELS_GRID,
         ]
+        .into_iter()
+        .chain(
+            self.grid
+                .columns()
+                .iter()
+                .filter(|col| col.sortable)
+                .map(|col| col.id),
+        )
+        .chain([ID_MODELS_GRID])
+    }
+
+    pub fn has_grid_focus(&self) -> bool {
+        self.grid_focused || self.grid.focused_header().is_some() || self.scrollbar_focused
     }
 
     pub fn sync_focus(&mut self, target: Option<NodeId>) {
@@ -269,6 +305,8 @@ impl ModelsState {
         let _ = self
             .all_quants_toggle
             .set_focused(target == Some(ID_MODELS_ALL_QUANTS));
+        self.scrollbar_focused = target == Some(ID_MODELS_SCROLLBAR);
+        self.grid.set_focused_header(target);
         self.grid_focused = matches!(target, Some(ID_MODELS_GRID))
             || target.is_some_and(|id| decode_cell_row(id).is_some());
     }
@@ -278,13 +316,14 @@ impl ModelsState {
         event: &InputEvent,
         now: Timestamp,
         hardware: Option<&HardwareInfo>,
+        tree: &UnstyledTree,
     ) -> Vec<Effect> {
         let prev_search = self.search.text().to_string();
         let prev_device = self.selected_device();
         let prev_fits = self.fits_only_toggle.is_toggled();
         let prev_all_quants = self.all_quants_toggle.is_toggled();
         let prev_sort = self.grid.sort_state();
-        let is_key = matches!(event, InputEvent::KeyDown { .. });
+        let is_key = matches!(event, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. });
 
         let mut eff = self.search.handle_event(event, now);
         if !is_key || self.device_seg_focused {
@@ -306,8 +345,8 @@ impl ModelsState {
             eff.push(Effect::SetFocus(ID_MODELS_GRID));
         }
 
-        // Only send key navigation to the DataGrid when the grid itself is focused.
-        if !is_key || self.grid_focused {
+        eff.extend(self.handle_scrollbar(event, tree));
+        if !is_key || self.grid_focused || self.grid.focused_header().is_some() {
             eff.extend(self.grid.handle_event(event, self.grid_body_height));
         }
 
@@ -326,27 +365,136 @@ impl ModelsState {
         eff
     }
 
+    fn scrollbar_track_length(&self) -> f64 {
+        self.grid_body_height - 2.0 * SCROLLBAR_INSET
+    }
+
+    pub fn cancel_scrollbar_drag(&mut self) -> Vec<Effect> {
+        self.scrollbar_drag.cancel()
+    }
+
+    pub fn is_scrollbar_dragging(&self) -> bool {
+        self.scrollbar_drag.is_dragging()
+    }
+
+    fn handle_scrollbar(&mut self, event: &InputEvent, tree: &UnstyledTree) -> Vec<Effect> {
+        match event {
+            InputEvent::PointerDown {
+                position,
+                button: PointerButton::Primary,
+                target: Some(ID_MODELS_SCROLLBAR),
+            } => {
+                let Some(thumb) = tree.bounds_of(ID_MODELS_SCROLLBAR) else {
+                    return Vec::new();
+                };
+                self.scrollbar_grab_offset = position.y - thumb.y;
+                let mut effects = self.scrollbar_drag.pointer_down(
+                    PointerButton::Primary,
+                    ID_MODELS_SCROLLBAR,
+                    *position,
+                );
+                effects.push(Effect::SetFocus(ID_MODELS_SCROLLBAR));
+                effects
+            }
+            InputEvent::PointerMoved { position, .. } => self.move_scrollbar(*position, tree),
+            InputEvent::PointerUp {
+                position,
+                button: PointerButton::Primary,
+                ..
+            } => {
+                let mut effects = self.move_scrollbar(*position, tree);
+                effects.extend(self.scrollbar_drag.pointer_up(PointerButton::Primary));
+                effects
+            }
+            InputEvent::WindowFocused(false)
+            | InputEvent::KeyDown {
+                key: Key::Escape, ..
+            } => self.cancel_scrollbar_drag(),
+            InputEvent::KeyDown { key, .. } if self.scrollbar_focused => {
+                let offset = self.grid.scroll_offset().y;
+                let step = f64::from(ROW_HEIGHT);
+                let value = match key {
+                    Key::ArrowUp => offset - step,
+                    Key::ArrowDown => offset + step,
+                    Key::PageUp => offset - self.grid_body_height,
+                    Key::PageDown => offset + self.grid_body_height,
+                    Key::Home => 0.0,
+                    Key::End => self.grid.max_scroll_y(),
+                    _ => return Vec::new(),
+                };
+                self.grid.scroll_to_y(value)
+            }
+            InputEvent::SemanticAction {
+                target: ID_MODELS_SCROLLBAR,
+                action,
+            } if tree.bounds_of(ID_MODELS_SCROLLBAR).is_some() => {
+                let offset = self.grid.scroll_offset().y;
+                let step = f64::from(ROW_HEIGHT);
+                match action {
+                    SemanticAction::Focus => {
+                        vec![Effect::SetFocus(ID_MODELS_SCROLLBAR), Effect::RequestRedraw]
+                    }
+                    SemanticAction::Increment => self.grid.scroll_to_y(offset + step),
+                    SemanticAction::Decrement => self.grid.scroll_to_y(offset - step),
+                    SemanticAction::SetValue(value) => self.grid.scroll_to_y(*value),
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn move_scrollbar(&mut self, position: Point, tree: &UnstyledTree) -> Vec<Effect> {
+        if self.scrollbar_drag.pointer_move(position).is_none() {
+            return Vec::new();
+        }
+        let track_length = self.scrollbar_track_length();
+        let (Some(table), Some((_, thumb_height))) = (
+            tree.bounds_of(ID_MODELS_GRID),
+            self.grid.vertical_thumb(track_length, SCROLLBAR_MIN_THUMB),
+        ) else {
+            return self.cancel_scrollbar_drag();
+        };
+        let travel = track_length - thumb_height;
+        if travel <= 0.0 {
+            return self.cancel_scrollbar_drag();
+        }
+
+        // Overshooting an end doesn't change where the pointer grabbed the thumb.
+        let track_top = table.y + f64::from(ROW_HEIGHT) + SCROLLBAR_INSET;
+        let thumb_top = position.y - self.scrollbar_grab_offset;
+        let position_on_track = ((thumb_top - track_top) / travel).clamp(0.0, 1.0);
+        self.grid
+            .scroll_to_y(position_on_track * self.grid.max_scroll_y())
+    }
+
     pub fn build(
         &mut self,
         tree: &mut UnstyledTree,
         description_rows: &mut DescriptionListRows,
         parent: NodeId,
-        content_w: f32,
-        avail_h: f32,
+        available: Size,
+        scale_factor: f64,
         tokens: &GeistTokens,
     ) {
+        let content_w = available.width as f32;
         self.build_toolbar(tree, parent, content_w, tokens);
 
         let detail_h = 156.0_f32;
         let summary_h = 18.0_f32;
         let toolbar_h = tokens.ctrl_height;
         let gaps = 12.0 * 3.0;
-        let grid_total_h = (avail_h - toolbar_h - summary_h - detail_h - gaps).max(128.0);
-        let grid_body_h = (grid_total_h - ROW_HEIGHT).max(96.0);
-        self.grid_body_height = grid_body_h as f64;
+        let grid_total_h =
+            (available.height as f32 - toolbar_h - summary_h - detail_h - gaps).max(128.0);
+        let rows_per_page = ((grid_total_h - ROW_HEIGHT) / ROW_HEIGHT).floor();
+        self.grid_body_height = f64::from(rows_per_page * ROW_HEIGHT);
+        self.grid.set_viewport(Size {
+            width: available.width,
+            height: self.grid_body_height,
+        });
 
         self.build_summary_line(tree, parent, content_w, tokens);
-        self.build_grid(tree, parent, content_w, grid_body_h, tokens);
+        self.build_grid(tree, parent, available.width, scale_factor, tokens);
         self.build_detail_inspector(tree, description_rows, parent, content_w, tokens);
     }
 
@@ -480,51 +628,72 @@ impl ModelsState {
         );
     }
 
+    fn visible_rows(&self) -> Range<usize> {
+        let visible = self.grid.visible_row_range(self.grid_body_height, 0);
+        let rows_per_page = (self.grid_body_height / f64::from(ROW_HEIGHT)) as usize;
+        visible.start..visible.end.min(visible.start + rows_per_page)
+    }
+
     fn build_grid(
         &self,
         tree: &mut UnstyledTree,
         parent: NodeId,
-        content_w: f32,
-        body_h: f32,
+        content_w: f64,
+        scale_factor: f64,
         tokens: &GeistTokens,
     ) {
-        let total_base: f64 = COL_SPECS.iter().map(|(_, w)| *w).sum();
-        let scale = (content_w as f64 / total_base).max(0.65);
-        let mut col_widths: Vec<f32> = COL_SPECS
-            .iter()
-            .map(|(_, w)| (*w * scale).floor() as f32)
-            .collect();
-        // Give any leftover pixels to the Model name column so the grid fills content_w cleanly.
-        let sum_w: f32 = col_widths.iter().sum();
-        if let Some(first) = col_widths.first_mut() {
-            *first = (*first + (content_w - sum_w)).max(120.0);
-        }
+        let width_px = (content_w * scale_factor).round();
+        let width = width_px / scale_factor;
+        let total_base: f64 = COL_SPECS.iter().map(|(_, base)| base).sum();
+        let col_scale = (width / total_base).max(0.65);
+        let other_width = (total_base - COL_SPECS[0].1) * col_scale;
+        let first_width = (width - other_width).max(120.0);
+        let fit = (width / (first_width + other_width)).min(1.0);
+        let pixels_per_base = col_scale * fit * scale_factor;
+        let mut remaining_base = total_base;
+        let mut previous_edge = 0.0;
+        // Snap each shared edge once, then use that edge for both adjoining columns.
+        let col_widths = COL_SPECS.map(|(_, base)| {
+            remaining_base -= base;
+            let edge = width_px - (remaining_base * pixels_per_base).round();
+            let span = (edge - previous_edge) / scale_factor;
+            previous_edge = edge;
+            span as f32
+        });
 
-        let visible = self.grid.visible_row_range(body_h as f64, 0);
-        let max_rows_in_box = (body_h / ROW_HEIGHT).floor().max(1.0) as usize;
-        let vis_end = visible.end.min(visible.start + max_rows_in_box);
-        let vis_range = visible.start..vis_end;
+        let vis_range = self.visible_rows();
+        let last_visible_row = vis_range.clone().next_back();
+        let table_height = (1 + vis_range.len()) as f32 * ROW_HEIGHT;
 
         let mut grid_layout = flex_col(0.0);
+        grid_layout.flex_shrink = 0.0;
         grid_layout.size = taffy::Size {
-            width: taffy::Dimension::length(content_w),
-            height: taffy::Dimension::length(ROW_HEIGHT + body_h),
+            width: taffy::Dimension::length(width as f32),
+            height: taffy::Dimension::length(table_height),
         };
+        let radius = tokens.radius_card;
+        let mut container_layout = grid_layout.clone();
+        container_layout.position = taffy::Position::Relative;
         tree.add_part(
             Some(parent),
+            PartSpec::new(ID_MODELS_GRID_CONTAINER).layout(container_layout),
+        );
+        tree.add_part(
+            Some(ID_MODELS_GRID_CONTAINER),
             PartSpec::new(ID_MODELS_GRID)
                 .layout(grid_layout)
                 .semantics(
                     SemanticsNode::new(ID_MODELS_GRID, Role::Grid, "Recommended models")
                         .with_set_size(self.visible_indices.len()),
                 )
-                .style(tokens.surface_style()),
+                .style(Style::new().base(BoxStyle::new().bg(tokens.surface).radius(radius)))
+                .render_slot(move |cx, rect, _| cx.push_rounded_clip(rect, radius)),
         );
 
         // Header row
         let mut hdr_layout = flex_row(0.0);
         hdr_layout.size = taffy::Size {
-            width: taffy::Dimension::length(content_w),
+            width: taffy::Dimension::percent(1.0),
             height: taffy::Dimension::length(ROW_HEIGHT),
         };
         tree.add_part(
@@ -540,16 +709,36 @@ impl ModelsState {
 
         for (cidx, &cw) in col_widths.iter().enumerate() {
             let cell_layout = taffy::Style {
+                flex_shrink: 0.0,
                 size: taffy::Size {
                     width: taffy::Dimension::length(cw),
                     height: taffy::Dimension::length(ROW_HEIGHT),
                 },
                 ..Default::default()
             };
-            if let Some(hdr) = data_grid_column_header_part(&self.grid, cidx, cell_layout, tokens) {
+            let col = &self.grid.columns()[cidx];
+            if col.sortable {
+                let header_id = NodeId(ID_MODELS_COL_HEADER_BASE + cidx as u64);
+                if let Some((header, button)) = data_grid_sortable_column_header_parts(
+                    &self.grid,
+                    cidx,
+                    header_id,
+                    cell_layout,
+                    tokens,
+                ) {
+                    tree.add_part(Some(ID_MODELS_GRID_HDR), header);
+                    tree.add_part(Some(header_id), button);
+                }
+            } else if let Some(hdr) =
+                data_grid_column_header_part(&self.grid, cidx, cell_layout, tokens)
+            {
                 tree.add_part(Some(ID_MODELS_GRID_HDR), hdr);
             }
         }
+        tree.add_part(
+            Some(ID_MODELS_GRID_HDR),
+            grid_clip_end_part(ID_MODELS_GRID_HDR_CLIP_END),
+        );
 
         // Visible rows
         for vis_r in vis_range {
@@ -562,18 +751,29 @@ impl ModelsState {
 
             let mut row_layout = flex_row(0.0);
             row_layout.size = taffy::Size {
-                width: taffy::Dimension::length(content_w),
+                width: taffy::Dimension::percent(1.0),
                 height: taffy::Dimension::length(ROW_HEIGHT),
             };
-            tree.add_part(
-                Some(ID_MODELS_GRID),
-                PartSpec::new(row_node_id).layout(row_layout).semantics(
-                    SemanticsNode::new(row_node_id, Role::GridRow, format!("Row {}", vis_r + 1))
-                        .with_selected(selected)
-                        .with_pos_in_set(vis_r + 1)
-                        .with_set_size(self.visible_indices.len()),
-                ),
+            let mut row_part = PartSpec::new(row_node_id).layout(row_layout).semantics(
+                SemanticsNode::new(row_node_id, Role::GridRow, format!("Row {}", vis_r + 1))
+                    .with_selected(selected)
+                    .with_pos_in_set(vis_r + 1)
+                    .with_set_size(self.visible_indices.len()),
             );
+            if Some(vis_r) == last_visible_row {
+                row_part = row_part.render_slot(move |cx, rect, _| {
+                    let height = f64::from(table_height);
+                    cx.push_rounded_clip(
+                        Rect {
+                            y: rect.y + rect.height - height,
+                            height,
+                            ..rect
+                        },
+                        radius,
+                    );
+                });
+            }
+            tree.add_part(Some(ID_MODELS_GRID), row_part);
 
             let cells = format_row_cells(row);
             for (cidx, (text, &cw)) in cells.into_iter().zip(col_widths.iter()).enumerate() {
@@ -592,6 +792,111 @@ impl ModelsState {
                 );
             }
         }
+
+        if last_visible_row.is_some() {
+            // Only the bottom row's backgrounds can reach the rounded corners.
+            tree.add_part(
+                Some(ID_MODELS_GRID),
+                grid_clip_end_part(ID_MODELS_GRID_CLIP_END),
+            );
+        }
+        self.build_grid_scrollbar(tree);
+    }
+
+    fn build_grid_scrollbar(&self, tree: &mut UnstyledTree) {
+        let Some((offset, height)) = self
+            .grid
+            .vertical_thumb(self.scrollbar_track_length(), SCROLLBAR_MIN_THUMB)
+        else {
+            return;
+        };
+        let layout = taffy::Style {
+            position: taffy::Position::Absolute,
+            inset: taffy::Rect {
+                top: taffy::LengthPercentageAuto::length(
+                    ROW_HEIGHT + (SCROLLBAR_INSET + offset) as f32,
+                ),
+                right: taffy::LengthPercentageAuto::length(2.0),
+                left: taffy::LengthPercentageAuto::auto(),
+                bottom: taffy::LengthPercentageAuto::auto(),
+            },
+            size: taffy::Size {
+                width: taffy::Dimension::length(6.0),
+                height: taffy::Dimension::length(height as f32),
+            },
+            ..Default::default()
+        };
+        tree.add_part(
+            Some(ID_MODELS_GRID_CONTAINER),
+            PartSpec::new(ID_MODELS_SCROLLBAR)
+                .layout(layout)
+                .z_index(1)
+                .interactive(true)
+                .cursor(CursorIcon::Grab)
+                .semantics(
+                    SemanticsNode::new(ID_MODELS_SCROLLBAR, Role::ScrollBar, "Scroll models")
+                        .with_controls([ID_MODELS_GRID])
+                        .with_orientation(Orientation::Vertical)
+                        .with_numeric(
+                            self.grid.scroll_offset().y,
+                            0.0,
+                            self.grid.max_scroll_y(),
+                            f64::from(ROW_HEIGHT),
+                        ),
+                ),
+        );
+    }
+
+    pub fn paint_grid_frame(
+        &self,
+        cx: &mut PaintCx<'_>,
+        tree: &UnstyledTree,
+        scale_factor: f64,
+        tokens: &GeistTokens,
+    ) {
+        let Some(table) = tree.bounds_of(ID_MODELS_GRID) else {
+            return;
+        };
+        paint_data_grid_dividers(
+            cx,
+            table,
+            scale_factor,
+            self.grid
+                .columns()
+                .iter()
+                .skip(1)
+                .filter_map(|column| tree.bounds_of(column.id).map(|rect| rect.x)),
+            self.visible_rows().filter_map(|row| {
+                let id = NodeId(ID_MODELS_ROW_BASE + row as u64);
+                tree.bounds_of(id).map(|rect| rect.y)
+            }),
+            tokens,
+        );
+        cx.stroke_rounded_rect(table, tokens.radius_card, 1.0, tokens.border);
+    }
+
+    pub fn paint_scrollbar_overlay(
+        &self,
+        cx: &mut PaintCx<'_>,
+        tree: &UnstyledTree,
+        hovered: Option<NodeId>,
+        tokens: &GeistTokens,
+    ) {
+        let Some(thumb) = tree.bounds_of(ID_MODELS_SCROLLBAR) else {
+            return;
+        };
+        let color = if self.is_scrollbar_dragging() {
+            tokens.border_active
+        } else if hovered == Some(ID_MODELS_SCROLLBAR) {
+            tokens.border_hover
+        } else {
+            tokens.border_strong
+        };
+        let mut style = BoxStyle::new().bg(color).radius(3.0);
+        if self.scrollbar_focused && tree.focus_visible().is_focus_visible_for(false) {
+            style = style.focus_ring(2.0, 1.0, tokens.ring);
+        }
+        style.paint(cx, thumb, None);
     }
 
     fn build_detail_inspector(
@@ -672,6 +977,19 @@ impl ModelsState {
     fn find_catalog_model(&self, id: &str) -> Option<&CatalogModel> {
         self.catalog.models.iter().find(|m| m.id == id)
     }
+}
+
+fn grid_clip_end_part(id: NodeId) -> PartSpec {
+    PartSpec::new(id)
+        .layout(taffy::Style {
+            position: taffy::Position::Absolute,
+            size: taffy::Size {
+                width: taffy::Dimension::percent(1.0),
+                height: taffy::Dimension::percent(1.0),
+            },
+            ..Default::default()
+        })
+        .render_slot(|cx, _, _| cx.pop_clip())
 }
 
 #[allow(clippy::too_many_arguments)]

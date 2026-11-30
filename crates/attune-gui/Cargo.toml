@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-uicraft = { path = "../../../ui/crates/uicraft", features = ["native-dialogs"] }
+uicraft = { git = "https://github.com/Nghiathan13/uicraft", tag = "v0.1.0", features = ["native-dialogs"] }
 
 attune-hal = { path = "../attune-hal" }
 attune-fetch = { path = "../attune-fetch" }

@@ -23,26 +23,78 @@ pub enum DataGridCellOverflow {
 }
 
 pub fn data_grid_header_style(tokens: &GeistTokens) -> Style {
-    tokens.interactive_style()
-}
-
-pub fn data_grid_cell_style(tokens: &GeistTokens, selected: bool) -> Style {
-    let bg = if selected {
-        tokens.surface_active
-    } else {
-        Color::TRANSPARENT
-    };
     Style::new()
-        .base(
-            BoxStyle::new()
-                .bg(bg)
-                .border(1.0, tokens.border_disabled)
-                .text(tokens.font_size, false, GeistTokens::rgb(tokens.fg)),
-        )
+        .base(BoxStyle::new().text(tokens.font_size, false, GeistTokens::rgb(tokens.fg)))
         .when(
             PartStateFlags::HOVER,
             BoxStyle::new().bg(tokens.surface_hover),
         )
+        .when(
+            PartStateFlags::PRESSED,
+            BoxStyle::new().bg(tokens.surface_active),
+        )
+        .when(
+            PartStateFlags::FOCUS_VISIBLE,
+            BoxStyle::new().focus_ring(2.0, 2.0, tokens.ring),
+        )
+}
+
+pub fn data_grid_cell_style(tokens: &GeistTokens, selected: bool) -> Style {
+    let base = BoxStyle::new().text(tokens.font_size, false, GeistTokens::rgb(tokens.fg));
+    let base = if selected {
+        base.bg(tokens.surface_active)
+    } else {
+        base
+    };
+    Style::new().base(base).when(
+        PartStateFlags::HOVER,
+        BoxStyle::new().bg(tokens.surface_hover),
+    )
+}
+
+/// Paint shared dividers aligned to one physical pixel across the header and body.
+/// Pass the full table bounds and the starts of interior columns and body rows.
+pub fn paint_data_grid_dividers(
+    cx: &mut PaintCx<'_>,
+    table: Rect,
+    scale_factor: f64,
+    column_starts: impl IntoIterator<Item = f64>,
+    row_starts: impl IntoIterator<Item = f64>,
+    tokens: &GeistTokens,
+) {
+    let pixel = scale_factor.recip();
+    let snap = |coord: f64| (coord * scale_factor).round() * pixel;
+    let left = snap(table.x) + pixel;
+    let top = snap(table.y) + pixel;
+    let width = snap(table.x + table.width) - left - pixel;
+    let height = snap(table.y + table.height) - top - pixel;
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    for x in column_starts {
+        cx.fill_rounded_rect(
+            Rect {
+                x: snap(x),
+                y: top,
+                width: pixel,
+                height,
+            },
+            0.0,
+            tokens.border_disabled,
+        );
+    }
+    for y in row_starts {
+        cx.fill_rounded_rect(
+            Rect {
+                x: left,
+                y: snap(y),
+                width,
+                height: pixel,
+            },
+            0.0,
+            tokens.border_disabled,
+        );
+    }
 }
 
 pub fn data_grid_column_header_part(
@@ -60,15 +112,43 @@ pub fn data_grid_column_header_part(
     Some(
         PartSpec::new(col.id)
             .layout(layout)
-            .interactive(true)
+            .interactive(col.sortable)
+            .cursor(if col.sortable {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            })
+            .state(
+                PartState::new().with_flag(PartStateFlags::PRESSED, grid.is_header_pressed(col.id)),
+            )
             .text(format!("{}{arrow}", col.label))
-            .semantics(SemanticsNode::new(
-                col.id,
-                Role::ColumnHeader,
-                col.label.clone(),
-            ))
+            .semantics(grid.column_header_semantics(col_idx)?)
             .style(data_grid_header_style(tokens)),
     )
+}
+
+/// Build a column header and its full-cell sort button. Mount the button inside the header.
+pub fn data_grid_sortable_column_header_parts(
+    grid: &DataGrid,
+    col_idx: usize,
+    header_id: NodeId,
+    layout: taffy::Style,
+    tokens: &GeistTokens,
+) -> Option<(PartSpec, PartSpec)> {
+    let col = grid.columns().get(col_idx).filter(|col| col.sortable)?;
+    let button_layout = taffy::Style {
+        size: taffy::Size {
+            width: taffy::Dimension::percent(1.0),
+            height: taffy::Dimension::percent(1.0),
+        },
+        ..Default::default()
+    };
+    let mut button = data_grid_column_header_part(grid, col_idx, button_layout, tokens)?;
+    let mut semantics = button.semantics.take()?;
+    semantics.id = header_id;
+    let header = PartSpec::new(header_id).layout(layout).semantics(semantics);
+    let button = button.semantics(SemanticsNode::new(col.id, Role::Button, col.label.clone()));
+    Some((header, button))
 }
 
 /// Clipped `DataGrid` cell with selectable [`DataGridCellOverflow`] (`Wrap` default / `Ellipsis` / `Clip`).
@@ -87,9 +167,10 @@ pub fn data_grid_cell_part(
 
     PartSpec::new(id)
         .layout(taffy::Style {
+            flex_shrink: 0.0,
             size: taffy::Size {
                 width: taffy::Dimension::length(width),
-                height: taffy::Dimension::length(row_height.max(tokens.ctrl_height)),
+                height: taffy::Dimension::length(row_height),
             },
             ..Default::default()
         })

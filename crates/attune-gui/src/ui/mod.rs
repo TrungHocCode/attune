@@ -10,6 +10,5 @@ pub mod input;
 pub mod resizable;
 pub mod segmented_control;
 pub mod sidebar;
-pub mod status_bar;
 pub mod toggle;
 pub mod tokens;

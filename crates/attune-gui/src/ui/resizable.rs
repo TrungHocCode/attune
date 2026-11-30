@@ -1,12 +1,11 @@
-//! Neutral Resizable recipe — IDE-style split-pane drag handle (6px hit target, 1px hairline at rest,
-//! 2px highlighted line on Hover/Drag, 0 hardcoded RGBs).
+//! Neutral Resizable recipe — split-pane drag handle (6px hit target, 2px line on hover or drag).
 //! Installed via `uicraft add resizable`. Override `.style(...)` freely whenever needed.
 
 use uicraft::prelude::*;
 
 use super::tokens::GeistTokens;
 
-/// Comfortable pointer grab thickness (logical px) around the centered 1px visual divider.
+/// Pointer grab thickness (logical px) around the divider.
 pub const RESIZABLE_HIT_SIZE: f32 = 6.0;
 
 /// Returns the matching OS resize cursor (`ColResize` for vertical divider / `RowResize` for horizontal).
@@ -41,13 +40,14 @@ pub fn resizable_handle_part(
         .render_slot(move |cx, rect, state| {
             let active = dragging || state.flags.contains(PartStateFlags::PRESSED);
             let hovered = state.flags.contains(PartStateFlags::HOVER);
-            let (thickness, color) = if active {
-                (2.0, t.ring)
+            let color = if active {
+                t.ring
             } else if hovered {
-                (2.0, t.border_hover)
+                t.border_hover
             } else {
-                (1.0, t.border)
+                return;
             };
+            let thickness = 2.0;
 
             let vertical_divider = rect.width <= rect.height;
             let bar = if vertical_divider {

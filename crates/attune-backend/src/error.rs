@@ -9,6 +9,17 @@ use thiserror::Error;
 /// A backend could not be resolved, spawned, or made healthy.
 #[derive(Debug, Error)]
 pub enum BackendError {
+    /// The caller stopped the pending operation.
+    #[error("llama-server startup cancelled")]
+    Cancelled,
+    /// The child exited while the caller still needed it.
+    #[error("llama-server exited with {status}: {detail}")]
+    Exited {
+        /// The OS exit status.
+        status: std::process::ExitStatus,
+        /// A short excerpt from the child output.
+        detail: String,
+    },
     /// No usable `llama-server`: nothing matched `--llama-server`,
     /// `ATTUNE_LLAMA_SERVER` or the `PATH` search, or the winner was not a
     /// runnable file.

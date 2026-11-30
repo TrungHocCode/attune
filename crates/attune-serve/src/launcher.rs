@@ -6,12 +6,14 @@
 //! `--force` skips validation). Everything process-level lives in
 //! [`attune_backend`].
 
+use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use attune_backend::{
-    ensure_model, list_devices, pick_device as pick_gpu_device, resolve_llama_server, Backend,
-    LlamaServerBackend, Paths, ServerGuard, ENV_LLAMA_SERVER,
+    ensure_model, health_wait_checked, list_devices_checked, pick_device as pick_gpu_device,
+    resolve_llama_server, Backend, BackendError, LlamaServerBackend, Paths, ServerGuard,
+    ENV_LLAMA_SERVER,
 };
 use attune_estimate::model::registry::TRUSTED_PUBLISHERS;
 use attune_hal::{GpuDevice, HardwareInfo};
@@ -19,7 +21,7 @@ use attune_profile::{validate, ModelSource, Profile, WarningKind};
 use serde::Serialize;
 
 use crate::server::is_loopback_host;
-use crate::ServeError;
+use crate::{ServeError, ShutdownSignal};
 
 /// Where `attune serve` should run a profile.
 ///
@@ -644,6 +646,15 @@ fn gpu_identity<'a>(devices: &'a [GpuDevice], preferred: Option<&str>) -> Option
 /// On any error after spawn the [`ServerGuard`] is dropped, so a health failure
 /// never leaves `llama-server` running.
 pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
+    launch_backend(options, None, &ShutdownSignal::new(), false)
+}
+
+pub(crate) fn launch_backend(
+    options: &ServeOptions,
+    detected_hardware: Option<&HardwareInfo>,
+    shutdown: &ShutdownSignal,
+    managed: bool,
+) -> Result<Serving, ServeError> {
     let host = options.host.trim();
     if host.is_empty() {
         return Err(ServeError::InvalidConfig(
@@ -651,7 +662,7 @@ pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
         ));
     }
     check_upstream_host(host)?;
-    if options.port == 0 {
+    if options.port == 0 && !managed {
         return Err(ServeError::InvalidConfig(
             "--port must be between 1 and 65535".to_string(),
         ));
@@ -662,6 +673,14 @@ pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
         ));
     }
 
+    let check = || {
+        if shutdown.is_requested() {
+            Err(BackendError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
     let raw =
         std::fs::read_to_string(&options.profile).map_err(|source| ServeError::ReadProfile {
             path: options.profile.display().to_string(),
@@ -688,12 +707,35 @@ pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
 
     let explicit = explicit_llama_server(options);
     let install_home = attune_fetch::home_dir().ok();
-    let (plan, binary, binary_warnings) = resolve_launch_binary(
+    let launch = resolve_launch_binary(
         &profile,
         options.device,
         explicit.as_deref(),
         install_home.as_deref(),
-    )?;
+    );
+    let (plan, binary, binary_warnings) = match launch {
+        Err(error @ ServeError::Backend(BackendError::NotFound { .. }))
+            if managed && explicit.is_none() =>
+        {
+            // The installed GPU build can also run without offloaded layers.
+            let Some((variant, binary)) = install_home
+                .as_deref()
+                .and_then(|home| installed_gpu_builds(home).into_iter().next())
+            else {
+                return Err(error);
+            };
+            let mut plan = plan_serve(
+                profile.device(),
+                &profile.engine.variant,
+                options.device,
+                &[],
+            )
+            .map_err(ServeError::InvalidConfig)?;
+            plan.variant = variant;
+            (plan, resolve_llama_server(Some(&binary))?, Vec::new())
+        }
+        other => other?,
+    };
 
     apply_device_plan(&mut profile, &plan);
 
@@ -703,7 +745,13 @@ pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
     let (current_fingerprint, ram_available) = if options.force {
         (String::new(), 0)
     } else {
-        let hardware = HardwareInfo::detect()?;
+        let fresh;
+        let (hardware, available_bytes) = if let Some(hardware) = detected_hardware {
+            (hardware, attune_hal::memory::detect()?.available_bytes)
+        } else {
+            fresh = HardwareInfo::detect()?;
+            (&fresh, fresh.memory.available_bytes)
+        };
         let gpu = if profile_is_gpu {
             gpu_identity(
                 &hardware.gpu.devices,
@@ -719,7 +767,7 @@ pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
             hardware.memory.total_bytes,
             gpu,
         );
-        (fingerprint, hardware.memory.available_bytes)
+        (fingerprint, available_bytes)
     };
     let mut prepared =
         prepare_profile(&profile, &current_fingerprint, ram_available, options.force);
@@ -728,8 +776,9 @@ pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
         prepared.warnings.push(CPU_OVERRIDE_NOTE.to_string());
     }
 
+    check()?;
     let (device_id, device_name) = if plan.gpu {
-        let devices = list_devices(&binary)?;
+        let devices = list_devices_checked(&binary, check)?;
         let id = pick_gpu_device(&devices, profile.load_config.gpu_name.as_deref())
             .ok_or_else(|| no_gpu_device_error(&binary))?;
         let name = devices
@@ -741,26 +790,27 @@ pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
         (None, None)
     };
 
+    check()?;
+    let port = if options.port == 0 {
+        TcpListener::bind((host, 0))
+            .and_then(|listener| listener.local_addr())
+            .map_err(|error| {
+                ServeError::Proxy(format!("could not allocate a local port: {error}"))
+            })?
+            .port()
+    } else {
+        options.port
+    };
     let paths = Paths::new(binary);
     let backend = LlamaServerBackend;
-    let guard = backend.spawn_with_device(
-        &prepared.profile,
-        &paths,
-        host,
-        options.port,
-        device_id.as_deref(),
-    )?;
+    let mut guard =
+        backend.spawn_with_device(&prepared.profile, &paths, host, port, device_id.as_deref())?;
 
-    let health_url = health_url_for(host, options.port);
-    let health_elapsed = match backend.health_wait(&health_url, options.timeout) {
-        Ok(elapsed) => elapsed,
-        Err(error) => {
-            // Explicit drop keeps the "health failure kills the child"
-            // invariant readable at the call site.
-            drop(guard);
-            return Err(error.into());
-        }
-    };
+    let health_url = health_url_for(host, port);
+    let health_elapsed = health_wait_checked(&health_url, options.timeout, || {
+        check()?;
+        guard.check_alive()
+    })?;
 
     let mut warnings = prepared.warnings;
     warnings.extend_from_slice(guard.warnings());
@@ -769,7 +819,7 @@ pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
         guard,
         profile: prepared.profile,
         profile_path: options.profile.clone(),
-        upstream: format!("{host}:{}", options.port),
+        upstream: format!("{host}:{port}"),
         health_url,
         health_elapsed,
         warnings,
@@ -1091,6 +1141,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir
+    }
+
+    #[cfg(unix)]
+    fn local_test_options(directory: &Path, script: &str) -> ServeOptions {
+        use std::os::unix::fs::PermissionsExt;
+
+        let model = directory.join("model.gguf");
+        std::fs::write(&model, b"model").expect("model fixture");
+        let profile = directory.join("profile.json");
+        let document = download_profile(&model.to_string_lossy(), None);
+        std::fs::write(&profile, document.to_json_string().expect("profile JSON"))
+            .expect("profile fixture");
+        let binary = directory.join("llama-server");
+        std::fs::write(&binary, script).expect("server fixture");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
+            .expect("executable fixture");
+        ServeOptions {
+            profile,
+            llama_server: Some(binary),
+            device: ServeDevice::Cpu,
+            host: "127.0.0.1".into(),
+            port: 0,
+            timeout: Duration::from_secs(10),
+            force: true,
+            download: DownloadConsent::No,
+            progress: |_, _| {},
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_startup_reports_a_child_exit_with_its_diagnostics() {
+        let directory = temp_home("local-child-exit");
+        let options = local_test_options(
+            &directory,
+            "#!/bin/sh\necho 'cannot load model' >&2\nexit 9\n",
+        );
+        let result = launch_backend(&options, None, &ShutdownSignal::new(), true);
+        assert!(
+            matches!(result, Err(ServeError::Backend(BackendError::Exited { status, detail }))
+            if status.code() == Some(9) && detail.contains("cannot load model"))
+        );
+        std::fs::remove_dir_all(directory).expect("clean fixtures");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_local_startup_reaps_the_child() {
+        use std::time::Instant;
+
+        let directory = temp_home("stop-local-startup");
+        let options = local_test_options(
+            &directory,
+            "#!/bin/sh\necho \"$$\" > \"$0.pid\"\nexec sleep 30\n",
+        );
+        let stop = ShutdownSignal::new();
+        let signal = stop.clone();
+        let worker = std::thread::spawn(move || launch_backend(&options, None, &signal, true));
+        let marker = directory.join("llama-server.pid");
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.request();
+        let result = worker.join().expect("launcher thread");
+        assert!(matches!(
+            result,
+            Err(ServeError::Backend(BackendError::Cancelled))
+        ));
+        let pid = std::fs::read_to_string(marker).expect("server started");
+        #[cfg(target_os = "linux")]
+        assert!(!Path::new("/proc").join(pid.trim()).exists());
+        let _ = pid;
+        std::fs::remove_dir_all(directory).expect("clean fixtures");
     }
 
     #[test]

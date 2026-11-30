@@ -2,12 +2,49 @@
 //! Spec: `item h=32 · font=12 · lh=16 · pad=8x8 · r=8 · icon=16 · gap=8`.
 //! Installed via `uicraft add sidebar`. Override `.style(...)` freely whenever needed.
 
+use std::sync::LazyLock;
+
 use uicraft::prelude::*;
 
 use super::tokens::GeistTokens;
 
 pub const SIDEBAR_EXPANDED_WIDTH: f32 = 220.0;
 pub const SIDEBAR_COLLAPSED_WIDTH: f32 = 48.0;
+
+// Lucide panel-left-close and panel-left-open, https://lucide.dev.
+// ISC License
+// Copyright (c) 2026 Lucide Icons and Contributors
+//
+// Permission to use, copy, modify, and/or distribute this software for any
+// purpose with or without fee is hereby granted, provided that the above
+// copyright notice and this permission notice appear in all copies.
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+static PANEL_LEFT_CLOSE: LazyLock<Option<SvgIcon>> = LazyLock::new(|| {
+    SvgIcon::parse(
+        r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="M9 3v18" />
+  <path d="m16 15-3-3 3-3" />
+</svg>"#,
+    )
+    .ok()
+});
+static PANEL_LEFT_OPEN: LazyLock<Option<SvgIcon>> = LazyLock::new(|| {
+    SvgIcon::parse(
+        r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="M9 3v18" />
+  <path d="m14 9 3 3-3 3" />
+</svg>"#,
+    )
+    .ok()
+});
 
 pub fn sidebar_container_part(
     id: NodeId,
@@ -42,13 +79,7 @@ pub fn sidebar_container_part_with_width(
     PartSpec::new(id)
         .layout(layout)
         .semantics(SemanticsNode::new(id, Role::Navigation, aria_label))
-        .style(
-            Style::new().base(
-                BoxStyle::new()
-                    .bg(tokens.surface)
-                    .border(1.0, tokens.border),
-            ),
-        )
+        .style(Style::new().base(BoxStyle::new().bg(tokens.surface)))
 }
 
 pub fn sidebar_section_header_part(
@@ -97,10 +128,11 @@ pub fn sidebar_item_style(tokens: &GeistTokens) -> Style {
         )
         .when(
             PartStateFlags::SELECTED,
-            BoxStyle::new()
-                .bg(tokens.surface_elevated)
-                .border(1.0, tokens.border)
-                .text(tokens.font_size, true, GeistTokens::rgb(tokens.fg)),
+            BoxStyle::new().bg(tokens.surface_elevated).text(
+                tokens.font_size,
+                true,
+                GeistTokens::rgb(tokens.fg),
+            ),
         )
         .when(
             PartStateFlags::HOVER,
@@ -112,10 +144,11 @@ pub fn sidebar_item_style(tokens: &GeistTokens) -> Style {
         )
         .when(
             PartStateFlags::PRESSED,
-            BoxStyle::new()
-                .bg(tokens.surface_active)
-                .border(1.0, tokens.border_active)
-                .text(tokens.font_size, false, GeistTokens::rgb(tokens.fg)),
+            BoxStyle::new().bg(tokens.surface_active).text(
+                tokens.font_size,
+                false,
+                GeistTokens::rgb(tokens.fg),
+            ),
         )
         .when(
             PartStateFlags::DISABLED,
@@ -311,47 +344,63 @@ pub fn sidebar_tab_item_part(
     )
 }
 
+fn sidebar_toggle_style(tokens: &GeistTokens) -> Style {
+    tokens.interactive_style().when(
+        PartStateFlags::NONE,
+        BoxStyle::new().border(0.0, Color::TRANSPARENT),
+    )
+}
+
 pub fn sidebar_toggle_button_part(
     button: &Button,
     sidebar_id: NodeId,
     collapsed: bool,
     tokens: &GeistTokens,
 ) -> PartSpec {
-    let label = if collapsed {
-        "Expand sidebar"
-    } else {
-        "Collapse sidebar"
-    };
-    let symbol = if collapsed { ">" } else { "<" };
-    PartSpec::new(button.id())
-        .layout(tokens.icon_control_layout())
+    let mut part = sidebar_toggle_part(button.id(), collapsed, tokens)
         .interactive(!button.is_disabled())
         .state(
             PartState::new()
                 .with_flag(PartStateFlags::PRESSED, button.is_pressed())
                 .with_flag(PartStateFlags::DISABLED, button.is_disabled()),
-        )
-        .text(symbol)
-        .semantics(
-            SemanticsNode::new(button.id(), Role::Button, label)
-                .with_expanded(!collapsed)
-                .with_controls([sidebar_id])
-                .with_disabled(button.is_disabled()),
-        )
-        .style(tokens.interactive_style())
+        );
+    if let Some(semantics) = &mut part.semantics {
+        semantics.controls.push(sidebar_id);
+        semantics.disabled = button.is_disabled();
+    }
+    part
 }
 
 pub fn sidebar_toggle_part(id: NodeId, collapsed: bool, tokens: &GeistTokens) -> PartSpec {
-    let label = if collapsed {
-        "Expand sidebar"
+    let (label, icon) = if collapsed {
+        ("Expand sidebar", &*PANEL_LEFT_OPEN)
     } else {
-        "Collapse sidebar"
+        ("Collapse sidebar", &*PANEL_LEFT_CLOSE)
     };
-    let symbol = if collapsed { ">" } else { "<" };
+    let tokens = *tokens;
     PartSpec::new(id)
         .layout(tokens.icon_control_layout())
         .interactive(true)
-        .text(symbol)
         .semantics(SemanticsNode::new(id, Role::Button, label).with_expanded(!collapsed))
-        .style(tokens.interactive_style())
+        .style(sidebar_toggle_style(&tokens))
+        .render_slot(move |cx, rect, state| {
+            if let Some(icon) = icon {
+                let size = f64::from(tokens.icon_size);
+                let color = if state.is_disabled() {
+                    tokens.fg_disabled
+                } else {
+                    tokens.fg
+                };
+                cx.draw_svg(
+                    Rect {
+                        x: rect.x + ((rect.width - size) * 0.5).round(),
+                        y: rect.y + ((rect.height - size) * 0.5).round(),
+                        width: size,
+                        height: size,
+                    },
+                    icon.clone(),
+                    color,
+                );
+            }
+        })
 }

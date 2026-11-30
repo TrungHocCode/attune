@@ -1,0 +1,1369 @@
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
+use uicraft::behaviors::DragBehavior;
+use uicraft::prelude::*;
+
+use crate::conversation_sessions::Sessions;
+use crate::ui::tokens::GeistTokens;
+
+const PANEL: NodeId = NodeId(800);
+const TITLE: NodeId = NodeId(801);
+const TRANSCRIPT: NodeId = NodeId(802);
+const COMPOSER: NodeId = NodeId(803);
+pub(crate) const EDITOR: NodeId = NodeId(804);
+const TOOLS: NodeId = NodeId(805);
+pub(crate) const SEND: NodeId = NodeId(806);
+pub(crate) const MODEL: NodeId = NodeId(807);
+const STATUS: NodeId = NodeId(808);
+const SCROLLBAR: NodeId = NodeId(809);
+const LATEST: NodeId = NodeId(810);
+const STORAGE_STATUS: NodeId = NodeId(811);
+const RECENTS: NodeId = NodeId(812);
+const RECENTS_HEADING: NodeId = NodeId(813);
+pub(crate) const NEW_CHAT: NodeId = NodeId(814);
+const PAGE: NodeId = NodeId(815);
+const NEWER: NodeId = NodeId(816);
+const OLDER: NodeId = NodeId(817);
+pub(crate) const EMPTY: NodeId = NodeId(818);
+const HEADER: NodeId = NodeId(819);
+const CONNECTION: NodeId = NodeId(820);
+const BLINK: TimerId = TimerId(804);
+const RECENT_BASE: u64 = 1 << 50;
+const MESSAGE_BASE: u64 = 1 << 51;
+const EMPTY_LABEL: &str = "Start a conversation";
+const PLACEHOLDER: &str = "Message your local model";
+const MESSAGE_GAP: f64 = 22.0;
+const MESSAGE_PADDING: f64 = 14.0;
+const LABEL_HEIGHT: f64 = 20.0;
+const CONTROL_PADDING: f32 = 8.0;
+const CONTROL_ICON_SIZE: f32 = 16.0;
+
+static PLUS: LazyLock<Option<SvgIcon>> = LazyLock::new(|| {
+    SvgIcon::parse(
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>"#,
+).ok()
+});
+static CHAT: LazyLock<Option<SvgIcon>> =
+    LazyLock::new(|| SvgIcon::parse(crate::ICON_CONVERSATIONS).ok());
+static SERVER: LazyLock<Option<SvgIcon>> =
+    LazyLock::new(|| SvgIcon::parse(crate::ICON_LOCAL_MODEL).ok());
+
+pub(crate) enum Route {
+    Conversation,
+    LocalModel,
+}
+
+pub(crate) struct ConversationsView {
+    pub sessions: Sessions,
+    platform: PlatformProfile,
+    editor: TextInput,
+    editor_scene: Scene,
+    editor_shape: ShapedLayout,
+    editor_content: Rect,
+    ime_rect: Rect,
+    focused: Option<NodeId>,
+    scale: f32,
+    send: Button,
+    model: Button,
+    model_label_width: Option<(String, f32, f32)>,
+    latest: Button,
+    new: Button,
+    newer: Button,
+    older: Button,
+    recent: Vec<(usize, Button)>,
+    recent_page: usize,
+    scroll: ScrollModel,
+    drag: DragBehavior,
+    following: bool,
+    transcript: Rect,
+    messages: Vec<MessageLayout>,
+    measure_width: f64,
+    measure_scale: f32,
+}
+
+struct MessageLayout {
+    bytes: usize,
+    height: f64,
+    text_width: f64,
+    top: f64,
+}
+
+impl ConversationsView {
+    pub fn new(platform: PlatformProfile) -> Self {
+        let sessions = Sessions::local();
+        Self {
+            editor: new_editor(platform, sessions.current().draft.clone()),
+            sessions,
+            platform,
+            editor_scene: Scene::new(),
+            editor_shape: ShapedLayout::default(),
+            editor_content: Rect::default(),
+            ime_rect: Rect::default(),
+            focused: None,
+            scale: 1.0,
+            send: Button::new(SEND),
+            model: Button::new(MODEL),
+            model_label_width: None,
+            latest: Button::new(LATEST),
+            new: Button::new(NEW_CHAT),
+            newer: Button::new(NEWER),
+            older: Button::new(OLDER),
+            recent: Vec::new(),
+            recent_page: 0,
+            scroll: ScrollModel::new(TRANSCRIPT, Size::default(), Size::default()),
+            drag: DragBehavior::new(),
+            following: true,
+            transcript: Rect::default(),
+            messages: Vec::new(),
+            measure_width: 0.0,
+            measure_scale: 0.0,
+        }
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.editor.is_focused()
+    }
+
+    pub fn owns_panel_focus(&self) -> bool {
+        self.focused
+            .is_some_and(|id| [EDITOR, SEND, MODEL, LATEST, TRANSCRIPT, SCROLLBAR].contains(&id))
+    }
+
+    pub fn hidden_focus(&self, id: NodeId, tree: &UnstyledTree, collapsed: bool) -> Option<NodeId> {
+        if (id.0 >= RECENT_BASE || matches!(id, NEWER | OLDER))
+            && !self.sidebar_focus_stops(collapsed).any(|stop| stop == id)
+        {
+            Some(NEW_CHAT)
+        } else if id == SCROLLBAR && self.thumb_rect().is_none()
+            || id == LATEST && tree.bounds_of(LATEST).is_none()
+        {
+            Some(TRANSCRIPT)
+        } else if id == SEND && self.send.is_disabled() {
+            Some(MODEL)
+        } else {
+            None
+        }
+    }
+
+    pub fn probe(&mut self, cx: &RuntimeCx) {
+        self.sessions.probe(cx.event_proxy());
+    }
+
+    pub fn sidebar_focus_stops(&self, collapsed: bool) -> impl Iterator<Item = NodeId> + '_ {
+        let has_pages = !collapsed
+            && self.recent.len()
+                < self
+                    .sessions
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.has_content())
+                    .count();
+        [NEW_CHAT]
+            .into_iter()
+            .chain(
+                self.recent
+                    .iter()
+                    .map(|(_, button)| button.id())
+                    .filter(move |_| !collapsed),
+            )
+            .chain(
+                [&self.newer, &self.older]
+                    .into_iter()
+                    .filter(move |button| has_pages && !button.is_disabled())
+                    .map(Button::id),
+            )
+    }
+
+    pub fn panel_focus_stops(&self, tree: &UnstyledTree) -> impl Iterator<Item = NodeId> {
+        [
+            (TRANSCRIPT, !self.messages.is_empty()),
+            (SCROLLBAR, self.thumb_rect().is_some()),
+            (LATEST, tree.bounds_of(LATEST).is_some()),
+            (EDITOR, true),
+            (MODEL, true),
+            (SEND, !self.send.is_disabled()),
+        ]
+        .into_iter()
+        .filter_map(|(id, enabled)| enabled.then_some(id))
+    }
+
+    pub fn sync_focus(&mut self, target: Option<NodeId>) -> Vec<Effect> {
+        self.focused = target;
+        for button in [
+            &mut self.send,
+            &mut self.model,
+            &mut self.latest,
+            &mut self.new,
+            &mut self.newer,
+            &mut self.older,
+        ]
+        .into_iter()
+        .chain(self.recent.iter_mut().map(|(_, button)| button))
+        {
+            let _ = button.set_focused(target == Some(button.id()));
+        }
+        let mut effects = if target != Some(EDITOR) {
+            self.editor.pointer_up()
+        } else {
+            Vec::new()
+        };
+        effects.extend(self.editor.set_focused(target == Some(EDITOR)));
+        effects.retain(|effect| !matches!(effect, Effect::SetFocus(_) | Effect::ClearFocus));
+        effects
+    }
+
+    pub fn leave(&mut self) -> Vec<Effect> {
+        self.sessions.save();
+        self.drag.cancel()
+    }
+
+    pub fn handle(
+        &mut self,
+        event: &InputEvent,
+        cx: &mut RuntimeCx,
+        visible: bool,
+        collapsed: bool,
+    ) -> (Vec<Effect>, Option<Route>) {
+        let mut effects = self.new.handle_event(event);
+        if !collapsed {
+            for (_, button) in &mut self.recent {
+                effects.extend(button.handle_event(event));
+            }
+            effects.extend(self.newer.handle_event(event));
+            effects.extend(self.older.handle_event(event));
+        }
+
+        let mut submit = false;
+        if visible {
+            effects.extend(self.handle_transcript(event));
+            let (edit, enter) = self.handle_editor(event, cx.now());
+            submit = enter;
+            if let Some(text) = edit.iter().find_map(|effect| match effect {
+                Effect::TextChanged { text, .. } => Some(text),
+                _ => None,
+            }) {
+                self.sessions.editing(text.clone());
+            }
+            effects.extend(edit);
+            effects.extend(self.send.handle_event(event));
+            effects.extend(self.model.handle_event(event));
+            if !self.following || self.latest.is_focused() {
+                effects.extend(self.latest.handle_event(event));
+            }
+            if self.editor.is_focused() {
+                cx.set_ime_cursor_area(self.ime_rect);
+            }
+        }
+
+        let activated = effects.iter().find_map(|effect| match effect {
+            Effect::Activated(id) => Some(*id),
+            _ => None,
+        });
+        let mut route = None;
+        match activated {
+            Some(NEW_CHAT) => {
+                let old = self.sessions.active;
+                self.sessions.new_chat();
+                self.recent_page = 0;
+                if old != self.sessions.active {
+                    effects.extend(self.restore_draft());
+                }
+                effects.push(Effect::SetFocus(EDITOR));
+                route = Some(Route::Conversation);
+            }
+            Some(NEWER) => self.recent_page = self.recent_page.saturating_sub(1),
+            Some(OLDER) => self.recent_page += 1,
+            Some(id) if id.0 >= RECENT_BASE => {
+                if let Some((session, _)) = self.recent.iter().find(|(_, button)| button.id() == id)
+                {
+                    if self.sessions.active != *session {
+                        self.sessions.switch_to(*session);
+                        effects.extend(self.restore_draft());
+                    }
+                    route = Some(Route::Conversation);
+                }
+            }
+            Some(MODEL) => route = Some(Route::LocalModel),
+            Some(LATEST) => {
+                self.following = true;
+                effects.push(Effect::SetFocus(TRANSCRIPT));
+                effects.push(Effect::RequestRedraw);
+            }
+            Some(SEND) if self.sessions.is_generating_here() => {
+                self.sessions.stop();
+                effects.push(Effect::SetFocus(EDITOR));
+            }
+            Some(SEND) => submit = true,
+            _ => {}
+        }
+        if submit {
+            let retry = activated == Some(SEND)
+                && self.editor.text().trim().is_empty()
+                && self.sessions.current().retry;
+            if self.sessions.start(retry, cx.event_proxy()) {
+                self.following = true;
+                self.recent_page = 0;
+                effects.extend(self.restore_editor());
+                effects.push(Effect::SetFocus(EDITOR));
+            }
+        }
+        (effects, route)
+    }
+
+    fn restore_editor(&mut self) -> Vec<Effect> {
+        let mut effects = self.editor.pointer_up();
+        effects.extend(self.editor.set_focused(false));
+        effects.retain(|effect| !matches!(effect, Effect::ClearFocus));
+        self.editor = new_editor(self.platform, self.sessions.current().draft.clone());
+        effects.push(Effect::RequestRedraw);
+        effects
+    }
+
+    fn restore_draft(&mut self) -> Vec<Effect> {
+        self.following = true;
+        self.messages.clear();
+        self.restore_editor()
+    }
+
+    fn handle_editor(&mut self, event: &InputEvent, now: Timestamp) -> (Vec<Effect>, bool) {
+        match event {
+            InputEvent::KeyDown {
+                key,
+                modifiers,
+                repeat,
+            } => {
+                if *key == Key::Enter && self.editor.is_focused() {
+                    if self
+                        .editor
+                        .preedit()
+                        .is_some_and(|preedit| !preedit.is_empty())
+                    {
+                        return (Vec::new(), false);
+                    }
+                    if !(modifiers.shift || modifiers.ctrl || modifiers.meta || modifiers.alt) {
+                        return (Vec::new(), !repeat);
+                    }
+                }
+            }
+            InputEvent::PointerDown {
+                button: PointerButton::Primary,
+                target: Some(EDITOR),
+                position,
+            } => {
+                let index =
+                    self.editor_shape
+                        .index_for_point(self.editor_content, *position, self.scale);
+                return (
+                    self.editor
+                        .pointer_down_at_index(index, *position, false, now),
+                    false,
+                );
+            }
+            InputEvent::PointerMoved { position, .. } if self.editor.is_dragging() => {
+                let index =
+                    self.editor_shape
+                        .index_for_point(self.editor_content, *position, self.scale);
+                return (self.editor.pointer_move_to_index(index), false);
+            }
+            InputEvent::SemanticAction {
+                target: EDITOR,
+                action: SemanticAction::Focus,
+            } => {
+                return (self.editor.set_focused(true), false);
+            }
+            _ => {}
+        }
+        (self.editor.handle_event(event, now), false)
+    }
+
+    fn handle_transcript(&mut self, event: &InputEvent) -> Vec<Effect> {
+        let area = |id| matches!(id, TRANSCRIPT | SCROLLBAR);
+        let mut effects = match event {
+            InputEvent::PointerWheel {
+                target: Some(id),
+                delta_y,
+                ..
+            } if area(*id) => self.scroll.scroll_by(0.0, -delta_y),
+            InputEvent::PointerDown {
+                target: Some(id),
+                position,
+                button: PointerButton::Primary,
+            } if area(*id) => {
+                let mut effects = vec![Effect::SetFocus(*id), Effect::RequestRedraw];
+                if *id == SCROLLBAR {
+                    effects.extend(self.drag.pointer_down(
+                        PointerButton::Primary,
+                        SCROLLBAR,
+                        *position,
+                    ));
+                }
+                effects
+            }
+            InputEvent::PointerMoved { position, .. } => self
+                .drag
+                .pointer_move(*position)
+                .map_or_else(Vec::new, |delta| {
+                    self.scroll
+                        .drag_vertical_thumb(delta.dy, self.transcript.height, 24.0)
+                }),
+            InputEvent::PointerUp { button, .. } => self.drag.pointer_up(*button),
+            InputEvent::WindowFocused(false) => self.drag.cancel(),
+            InputEvent::KeyDown { key, .. } if self.focused.is_some_and(area) => {
+                let page = self.transcript.height * 0.85;
+                match key {
+                    Key::ArrowUp => self.scroll.scroll_by(0.0, -40.0),
+                    Key::ArrowDown => self.scroll.scroll_by(0.0, 40.0),
+                    Key::PageUp => self.scroll.scroll_by(0.0, -page),
+                    Key::PageDown => self.scroll.scroll_by(0.0, page),
+                    Key::Home => self.scroll.scroll_to(0.0, 0.0),
+                    Key::End => self.scroll.scroll_to(0.0, self.scroll.max_scroll_y()),
+                    _ => Vec::new(),
+                }
+            }
+            InputEvent::SemanticAction { target, action } if area(*target) => match action {
+                SemanticAction::Focus => vec![Effect::SetFocus(*target), Effect::RequestRedraw],
+                SemanticAction::SetValue(value) if value.is_finite() => {
+                    self.scroll.scroll_to(0.0, *value)
+                }
+                SemanticAction::Increment => self.scroll.scroll_by(0.0, 40.0),
+                SemanticAction::Decrement => self.scroll.scroll_by(0.0, -40.0),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        if effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ScrollChanged { .. }))
+        {
+            self.following = self.scroll.max_scroll_y() - self.scroll.offset_y() < 3.0;
+            if self.following && self.focused == Some(LATEST) {
+                effects.push(Effect::SetFocus(TRANSCRIPT));
+            }
+        }
+        effects
+    }
+
+    pub fn build_sidebar(
+        &mut self,
+        tree: &mut UnstyledTree,
+        parent: NodeId,
+        collapsed: bool,
+        height: f32,
+        active: bool,
+        t: &GeistTokens,
+    ) {
+        tree.add_part(
+            Some(parent),
+            PartSpec::new(RECENTS)
+                .layout(flex_col(4.0))
+                .semantics(SemanticsNode::new(RECENTS, Role::Group, "Chat history")),
+        );
+        tree.add_part(
+            Some(RECENTS),
+            control(
+                &self.new,
+                "New chat",
+                PLUS.as_ref(),
+                collapsed,
+                false,
+                false,
+                row(30.0),
+                t,
+            ),
+        );
+        if collapsed {
+            self.recent.clear();
+            return;
+        }
+        let ids: Vec<_> = self
+            .sessions
+            .entries
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(id, session)| session.has_content().then_some(id))
+            .collect();
+        let rows = ((height - 335.0) / 32.0).floor().max(2.0) as usize;
+        let pages = ids.len().div_ceil(rows).max(1);
+        self.recent_page = self.recent_page.min(pages - 1);
+        let _ = self.newer.set_disabled(self.recent_page == 0);
+        let _ = self.older.set_disabled(self.recent_page + 1 == pages);
+        if ids.is_empty() {
+            self.recent.clear();
+            return;
+        }
+        tree.add_part(
+            Some(RECENTS),
+            caption(RECENTS_HEADING, "Recent", row(24.0), t.fg_muted, 11.0, 600),
+        );
+        let old = std::mem::take(&mut self.recent);
+        for &id in ids.iter().skip(self.recent_page * rows).take(rows) {
+            let button = old
+                .iter()
+                .find(|(shown, _)| *shown == id)
+                .map_or_else(|| Button::new(recent_id(id)), |(_, button)| button.clone());
+            let entry = &self.sessions.entries[id];
+            let label = if entry.messages.is_empty() {
+                "Draft".into()
+            } else {
+                entry.title()
+            };
+            tree.add_part(
+                Some(RECENTS),
+                control(
+                    &button,
+                    label,
+                    CHAT.as_ref(),
+                    false,
+                    active && self.sessions.active == id,
+                    false,
+                    row(28.0),
+                    t,
+                ),
+            );
+            self.recent.push((id, button));
+        }
+        if pages > 1 {
+            tree.add_part(
+                Some(RECENTS),
+                PartSpec::new(PAGE)
+                    .layout(flex_row(4.0))
+                    .semantics(SemanticsNode::new(PAGE, Role::Group, "History pages")),
+            );
+            for (button, label) in [(&self.newer, "Newer"), (&self.older, "Older")] {
+                let mut layout = row(24.0);
+                layout.flex_grow = 1.0;
+                layout.size.width = taffy::Dimension::length(0.0);
+                tree.add_part(
+                    Some(PAGE),
+                    control(button, label, None, false, false, false, layout, t),
+                );
+            }
+        }
+    }
+
+    pub fn build(
+        &mut self,
+        tree: &mut UnstyledTree,
+        parent: NodeId,
+        profile: Option<&str>,
+        popup_open: bool,
+        (text_engine, scale): (&mut TextEngine, f32),
+        t: &GeistTokens,
+    ) {
+        let mut layout = flex_col(10.0);
+        layout.size.width = taffy::Dimension::percent(1.0);
+        layout.max_size.width = taffy::LengthPercentageAuto::length(720.0);
+        layout.align_self = Some(taffy::AlignSelf::CENTER);
+        layout.flex_grow = 1.0;
+        layout.min_size.height = taffy::LengthPercentageAuto::length(0.0);
+        tree.add_part(
+            Some(parent),
+            PartSpec::new(PANEL)
+                .layout(layout)
+                .semantics(SemanticsNode::new(PANEL, Role::Group, "Chat")),
+        );
+
+        let current = self.sessions.current();
+        let title = if current.messages.is_empty() {
+            "Conversations".into()
+        } else {
+            current.title()
+        };
+        tree.add_part(
+            Some(PANEL),
+            PartSpec::new(HEADER)
+                .layout(flex_row(12.0))
+                .semantics(SemanticsNode::new(
+                    HEADER,
+                    Role::Group,
+                    "Conversation details",
+                )),
+        );
+        let mut title_layout = row(34.0);
+        title_layout.size.width = taffy::Dimension::length(0.0);
+        title_layout.flex_grow = 1.0;
+        tree.add_part(
+            Some(HEADER),
+            caption(TITLE, title.clone(), title_layout, t.fg, 21.0, 650)
+                .semantics(SemanticsNode::new(TITLE, Role::Heading, title).with_level(1)),
+        );
+        let (label, color) = match &self.sessions.model {
+            _ if self.sessions.model_transitioning => ("Preparing model…", t.fg_muted),
+            Some(Ok(Some(_))) => ("Local server ready", t.success),
+            Some(Ok(None)) => ("No model loaded", t.fg_muted),
+            Some(Err(_)) => ("Server unavailable", t.fg_muted),
+            None => ("Checking server…", t.fg_muted),
+        };
+        let mut connection_layout = row(34.0);
+        connection_layout.size.width = taffy::Dimension::length(120.0);
+        tree.add_part(
+            Some(HEADER),
+            caption(CONNECTION, label, connection_layout, color, 12.0, 500).semantics(
+                SemanticsNode::new(CONNECTION, Role::Status, label).with_live(LiveRegion::Polite),
+            ),
+        );
+
+        let mut layout = row(0.0);
+        layout.size.height = taffy::Dimension::auto();
+        layout.flex_grow = 1.0;
+        layout.flex_shrink = 1.0;
+        layout.min_size.height = taffy::LengthPercentageAuto::length(0.0);
+        tree.add_part(
+            Some(PANEL),
+            PartSpec::new(TRANSCRIPT)
+                .layout(layout)
+                .interactive(true)
+                .cursor(CursorIcon::Default)
+                .semantics(SemanticsNode::new(
+                    TRANSCRIPT,
+                    Role::Region,
+                    "Conversation transcript",
+                )),
+        );
+        if !self.following {
+            let mut layout = row(28.0);
+            layout.size.width = taffy::Dimension::length(126.0);
+            layout.align_self = Some(taffy::AlignSelf::CENTER);
+            tree.add_part(
+                Some(PANEL),
+                control(
+                    &self.latest,
+                    "Jump to latest",
+                    None,
+                    false,
+                    false,
+                    false,
+                    layout,
+                    t,
+                ),
+            );
+        }
+
+        let status = if self.sessions.is_busy() && !self.sessions.is_generating_here() {
+            "A reply is generating in another chat.".into()
+        } else {
+            current.status.clone()
+        };
+        let status = if status.is_empty() && !self.sessions.model_transitioning {
+            match &self.sessions.model {
+                Some(Err(error)) => error.clone(),
+                _ => String::new(),
+            }
+        } else {
+            status
+        };
+        // Keep a stable row while streaming so transcript and composer stay in place.
+        let mut part = caption(STATUS, status.clone(), row(22.0), t.fg_muted, 12.0, 400);
+        if !status.is_empty() {
+            part = part.semantics(
+                SemanticsNode::new(STATUS, Role::Status, status).with_live(LiveRegion::Polite),
+            );
+        }
+        tree.add_part(Some(PANEL), part);
+        if let Some(error) = &self.sessions.storage_error {
+            tree.add_part(
+                Some(PANEL),
+                caption(
+                    STORAGE_STATUS,
+                    error.clone(),
+                    row(22.0),
+                    t.warning,
+                    12.0,
+                    400,
+                )
+                .semantics(
+                    SemanticsNode::new(STORAGE_STATUS, Role::Status, error.clone())
+                        .with_live(LiveRegion::Polite),
+                ),
+            );
+        }
+
+        let mut layout = flex_col(8.0);
+        layout.padding = taffy::Rect::length(10.0);
+        layout.size.width = taffy::Dimension::percent(1.0);
+        layout.flex_shrink = 0.0;
+        tree.add_part(
+            Some(PANEL),
+            PartSpec::new(COMPOSER)
+                .layout(layout)
+                .semantics(
+                    SemanticsNode::new(COMPOSER, Role::Group, "Compose a message")
+                        .with_children([EDITOR, MODEL, SEND]),
+                )
+                .style(Style::new().base(
+                    BoxStyle::new().bg(t.surface_elevated).radius(14.0).border(
+                        1.0,
+                        if self.editor.is_focused() {
+                            t.border_active
+                        } else {
+                            t.border
+                        },
+                    ),
+                )),
+        );
+        tree.add_part(
+            Some(COMPOSER),
+            PartSpec::new(EDITOR)
+                .layout(row(70.0))
+                .interactive(true)
+                .text_input(true)
+                .semantics(
+                    self.editor
+                        .semantics_node("Message", Rect::default())
+                        .with_placeholder(PLACEHOLDER),
+                ),
+        );
+        let mut tools = flex_row(8.0);
+        tools.align_items = taffy::AlignItems::CENTER;
+        tools.justify_content = taffy::JustifyContent::SPACE_BETWEEN;
+        tree.add_part(Some(COMPOSER), PartSpec::new(TOOLS).layout(tools));
+        let model = match (&self.sessions.model, profile) {
+            (Some(Err(_)), _) => "Start local model".into(),
+            (Some(Ok(Some(model))), _) => {
+                model.rsplit(['/', '\\']).next().unwrap_or(model).to_owned()
+            }
+            (_, Some(profile)) => format!("Profile · {profile}"),
+            _ => "Local model".into(),
+        };
+        let icon = SERVER.as_ref();
+        let scale = scale.max(0.01);
+        let model_width = match &self.model_label_width {
+            Some((label, measured_scale, width)) if label == &model && *measured_scale == scale => {
+                *width
+            }
+            _ => {
+                let label_width = text_engine
+                    .measure_text(&model, control_label_style(t.fg), None, scale)
+                    .width;
+                let padding = control_label_inset(icon.is_some()) + CONTROL_PADDING;
+                let width = ((label_width + padding) * scale).ceil() / scale;
+                self.model_label_width = Some((model.clone(), scale, width));
+                width
+            }
+        };
+        let mut model_layout = row(32.0);
+        model_layout.size.width = taffy::Dimension::length(model_width);
+        model_layout.min_size.width = taffy::LengthPercentageAuto::length(0.0);
+        model_layout.flex_shrink = 1.0;
+        let mut model_part = control(
+            &self.model,
+            model.clone(),
+            icon,
+            false,
+            false,
+            false,
+            model_layout,
+            t,
+        );
+        let mut semantics = self
+            .model
+            .semantics_node(model, Rect::default())
+            .with_expanded(popup_open);
+        if popup_open {
+            semantics = semantics.with_controls([crate::serve_view::MODEL_POPUP]);
+        }
+        model_part.semantics = Some(semantics);
+        tree.add_part(Some(TOOLS), model_part);
+        let generating = self.sessions.is_generating_here();
+        let can_retry = current.retry && self.editor.text().trim().is_empty();
+        let was_disabled = self.send.is_disabled();
+        let _ = self.send.set_disabled(
+            !generating
+                && (self.sessions.is_busy()
+                    || self.sessions.model_transitioning
+                    || (!can_retry && self.editor.text().trim().is_empty())),
+        );
+        if was_disabled && !self.send.is_disabled() && self.focused == Some(SEND) {
+            let _ = self.send.set_focused(true);
+        }
+        let mut send_layout = row(32.0);
+        send_layout.size.width = taffy::Dimension::length(90.0);
+        let action = if generating {
+            "Stop"
+        } else if can_retry {
+            "Retry"
+        } else {
+            "Send"
+        };
+        tree.add_part(
+            Some(TOOLS),
+            control(&self.send, action, None, false, false, true, send_layout, t),
+        );
+    }
+
+    pub fn layout(
+        &mut self,
+        tree: &UnstyledTree,
+        engine: &mut TextEngine,
+        viewport: Size,
+        scale: f32,
+        t: &GeistTokens,
+    ) {
+        self.scale = scale;
+        self.transcript = tree.bounds_of(TRANSCRIPT).unwrap_or_default();
+        self.layout_messages(engine, t);
+        self.editor_scene.clear_commands();
+        if let Some(bounds) = tree.bounds_of(EDITOR) {
+            self.layout_editor(bounds, engine, viewport, t);
+        }
+    }
+
+    fn layout_messages(&mut self, engine: &mut TextEngine, t: &GeistTokens) {
+        let width = (self.transcript.width - 24.0).max(1.0);
+        if width != self.measure_width || self.scale != self.measure_scale {
+            self.measure_width = width;
+            self.measure_scale = self.scale;
+            self.messages.clear();
+        }
+        let entries = &self.sessions.current().messages;
+        let mut top = 12.0;
+        self.messages.truncate(entries.len());
+        for (index, message) in entries.iter().enumerate() {
+            let text_width = message_width(width, &message.role);
+            let style = body_style(t);
+            let bytes = message.content.len();
+            if index == self.messages.len() {
+                self.messages.push(MessageLayout {
+                    bytes: usize::MAX,
+                    height: 0.0,
+                    text_width,
+                    top,
+                });
+            }
+            let layout = &mut self.messages[index];
+            if layout.bytes != bytes {
+                let metrics = engine.measure_text(
+                    &message.content,
+                    style,
+                    Some(text_width as f32),
+                    self.scale,
+                );
+                layout.bytes = bytes;
+                layout.text_width = if message.role == "user" {
+                    (f64::from(metrics.width).ceil() + 2.0)
+                        .max(44.0)
+                        .min(text_width)
+                } else {
+                    text_width
+                };
+                layout.height = LABEL_HEIGHT
+                    + f64::from(metrics.height).max(22.0)
+                    + if message.role == "user" {
+                        MESSAGE_PADDING * 2.0
+                    } else {
+                        0.0
+                    };
+            }
+            layout.top = top;
+            top += layout.height + MESSAGE_GAP;
+        }
+        let _ = self.scroll.set_sizes(
+            Size {
+                width,
+                height: self.transcript.height,
+            },
+            Size { width, height: top },
+        );
+        if self.following {
+            let _ = self.scroll.scroll_to(0.0, self.scroll.max_scroll_y());
+        }
+    }
+
+    fn layout_editor(
+        &mut self,
+        bounds: Rect,
+        engine: &mut TextEngine,
+        viewport: Size,
+        t: &GeistTokens,
+    ) {
+        let style = body_style(t);
+        let mut bounds = inset(bounds, 5.0, 3.0);
+        bounds.width = bounds.width.max(1.0);
+        let offset = self.editor.scroll_offset();
+        let document_rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            height: bounds.height + offset.y,
+            ..bounds
+        };
+        let text = self.editor.text();
+        let caret_index = self.editor.cursor();
+        let mut display = Cow::Borrowed(text);
+        let mut visible_caret = caret_index;
+        if let Some(preedit) = self.editor.preedit().filter(|text| !text.is_empty()) {
+            let edited = display.to_mut();
+            edited.insert_str(caret_index, preedit);
+            visible_caret += preedit.len();
+        }
+        let caret = engine.caret_rect_for_index(
+            document_rect,
+            &display,
+            style,
+            TextAlign::Left,
+            visible_caret,
+            self.scale,
+        );
+        let height = engine
+            .measure_text(&display, style, Some(bounds.width as f32), self.scale)
+            .height;
+        let size = Size {
+            width: bounds.width,
+            height: bounds.height,
+        };
+        let _ = self.editor.ensure_caret_visible_in(caret, size, 3.0);
+        let offset = Point {
+            x: 0.0,
+            y: self
+                .editor
+                .scroll_offset()
+                .y
+                .min((f64::from(height) + 4.0 - bounds.height).max(0.0)),
+        };
+        self.editor.set_scroll_offset(offset);
+        self.editor_content = Rect {
+            y: bounds.y - offset.y,
+            height: bounds.height + offset.y,
+            ..bounds
+        };
+        self.editor_shape = engine
+            .layout_single(
+                self.editor_content,
+                self.editor.text(),
+                style,
+                TextAlign::Left,
+                self.scale,
+            )
+            .clone();
+        let mut cx = PaintCx::new(viewport, &mut self.editor_scene);
+        if self.editor.text().is_empty() && self.editor.preedit().is_none_or(str::is_empty) {
+            cx.draw_text_left(
+                bounds,
+                PLACEHOLDER,
+                TextStyle::new(14.0, GeistTokens::rgb(t.fg_muted)).line_height(1.5),
+            );
+        }
+        self.ime_rect = paint_text_editor(
+            &mut cx,
+            engine,
+            bounds,
+            self.editor.text(),
+            caret_index,
+            self.editor.selection_range(),
+            self.editor.preedit(),
+            self.editor.is_caret_visible(),
+            offset,
+            TextAlign::Left,
+            TextEditPaintStyle::new(style, t.border_hover, t.fg),
+            self.scale,
+        );
+    }
+
+    fn visible_messages(&self) -> impl Iterator<Item = (usize, &MessageLayout, Rect)> {
+        let offset = self.scroll.offset_y();
+        let start = self
+            .messages
+            .partition_point(|layout| layout.top + layout.height <= offset);
+        let visible_bottom = offset + self.transcript.height;
+        self.messages
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take_while(move |(_, layout)| layout.top < visible_bottom)
+            .map(move |(index, layout)| {
+                (
+                    index,
+                    layout,
+                    Rect {
+                        x: self.transcript.x + 10.0,
+                        y: self.transcript.y + layout.top - offset,
+                        width: self.measure_width,
+                        height: layout.height,
+                    },
+                )
+            })
+    }
+
+    pub fn paint(&self, cx: &mut PaintCx<'_>, hovered: Option<NodeId>, t: &GeistTokens) {
+        if self.focused == Some(TRANSCRIPT) {
+            cx.stroke_rounded_rect(self.transcript, 8.0, 1.0, t.border_hover);
+        }
+        cx.push_clip(self.transcript);
+        if self.messages.is_empty() {
+            let title = empty_title_rect(self.transcript);
+            cx.draw_text_centered(
+                title,
+                EMPTY_LABEL,
+                TextStyle::new(24.0, GeistTokens::rgb(t.fg)).weight(650),
+            );
+            cx.draw_text_centered(
+                Rect {
+                    y: title.y + title.height + 6.0,
+                    height: 52.0,
+                    ..title
+                },
+                "Ask a question or paste a prompt to chat with your local model.",
+                TextStyle::new(13.0, GeistTokens::rgb(t.fg_muted)),
+            );
+        }
+        let messages = &self.sessions.current().messages;
+        for (index, layout, rect) in self.visible_messages() {
+            let message = &messages[index];
+            let user = message.role == "user";
+            let mut rect = rect;
+            if user {
+                let width = layout.text_width + MESSAGE_PADDING * 2.0;
+                rect.x += rect.width - width;
+                rect.width = width;
+                cx.fill_rounded_rect(rect, 12.0, t.surface_elevated);
+                rect = inset(rect, MESSAGE_PADDING, MESSAGE_PADDING);
+            }
+            let sender = if user { "You" } else { "Assistant" };
+            cx.draw_text_left(
+                Rect {
+                    height: LABEL_HEIGHT,
+                    ..rect
+                },
+                sender,
+                TextStyle::new(12.0, GeistTokens::rgb(t.fg_muted)).weight(600),
+            );
+            cx.draw_text_left(
+                Rect {
+                    y: rect.y + LABEL_HEIGHT,
+                    height: rect.height - LABEL_HEIGHT,
+                    ..rect
+                },
+                &message.content,
+                body_style(t),
+            );
+        }
+        if let Some(thumb) = self.thumb_rect() {
+            let color = if self.focused == Some(SCROLLBAR)
+                || hovered == Some(SCROLLBAR)
+                || self.is_dragging()
+            {
+                t.fg_muted
+            } else {
+                t.border_hover
+            };
+            cx.fill_rounded_rect(inset(thumb, 4.0, 0.0), 3.0, color);
+        }
+        cx.pop_clip();
+        for cmd in self.editor_scene.commands() {
+            match cmd {
+                DrawCmd::PushClip { rect } => cx.push_clip(*rect),
+                DrawCmd::PopClip => cx.pop_clip(),
+                DrawCmd::FillRoundedRect {
+                    rect,
+                    radius,
+                    color,
+                } => cx.fill_rounded_rect(*rect, *radius, *color),
+                DrawCmd::DrawText {
+                    rect,
+                    text,
+                    style,
+                    align,
+                } => cx.draw_text_aligned(*rect, text.clone(), *style, *align),
+                DrawCmd::DrawRichText {
+                    rect,
+                    runs,
+                    align,
+                    overflow,
+                } => cx.draw_rich_text(*rect, runs.clone(), *align, *overflow),
+                _ => {}
+            }
+        }
+    }
+
+    fn thumb_rect(&self) -> Option<Rect> {
+        self.scroll
+            .vertical_thumb(self.transcript.height, 24.0)
+            .map(|(offset, height)| Rect {
+                x: self.transcript.x + self.transcript.width - 12.0,
+                y: self.transcript.y + offset,
+                width: 12.0,
+                height,
+            })
+    }
+
+    pub fn thumb_hit(&self, point: Point) -> Option<NodeId> {
+        self.thumb_rect()
+            .filter(|rect| rect.contains(point))
+            .map(|_| SCROLLBAR)
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_dragging()
+    }
+
+    pub fn thumb_cursor(&self, hovered: Option<NodeId>) -> Option<CursorIcon> {
+        if self.is_dragging() {
+            Some(CursorIcon::Grabbing)
+        } else if hovered == Some(SCROLLBAR) {
+            Some(CursorIcon::Grab)
+        } else {
+            None
+        }
+    }
+
+    pub fn add_transcript_semantics(&self, tree: &mut SemanticsTree) {
+        let mut children = Vec::new();
+        if self.messages.is_empty() {
+            tree.push(
+                SemanticsNode::new(EMPTY, Role::Heading, EMPTY_LABEL)
+                    .with_level(2)
+                    .with_bounds(empty_title_rect(self.transcript)),
+            );
+            children.push(EMPTY);
+        }
+        for (index, _, rect) in self.visible_messages() {
+            let message = &self.sessions.current().messages[index];
+            let label = if message.role == "user" {
+                "You"
+            } else {
+                "Assistant"
+            };
+            let id = NodeId(MESSAGE_BASE + index as u64);
+            let y = rect.y.max(self.transcript.y);
+            let bottom = (rect.y + rect.height).min(self.transcript.y + self.transcript.height);
+            tree.push(
+                SemanticsNode::new(id, Role::Label, label)
+                    .with_text_value(&message.content)
+                    .with_bounds(Rect {
+                        y,
+                        height: bottom - y,
+                        ..rect
+                    }),
+            );
+            children.push(id);
+        }
+        if let Some(bounds) = self.thumb_rect() {
+            tree.push(
+                SemanticsNode::new(SCROLLBAR, Role::ScrollBar, "Scroll conversation")
+                    .with_bounds(bounds)
+                    .with_controls([TRANSCRIPT])
+                    .with_orientation(Orientation::Vertical)
+                    .with_numeric(
+                        self.scroll.offset_y(),
+                        0.0,
+                        self.scroll.max_scroll_y(),
+                        40.0,
+                    ),
+            );
+            children.push(SCROLLBAR);
+        }
+        if let Some(transcript) = tree.nodes.iter_mut().find(|node| node.id == TRANSCRIPT) {
+            transcript.children = children;
+        }
+    }
+}
+
+pub(crate) fn recent_id(index: usize) -> NodeId {
+    NodeId(RECENT_BASE + index as u64)
+}
+
+fn new_editor(platform: PlatformProfile, text: String) -> TextInput {
+    TextInput::multiline(EDITOR, text, platform)
+        .with_page_lines(3)
+        .with_blink_timer(BLINK, 530)
+}
+
+fn row(height: f32) -> taffy::Style {
+    taffy::Style {
+        size: taffy::Size {
+            width: taffy::Dimension::percent(1.0),
+            height: taffy::Dimension::length(height),
+        },
+        flex_shrink: 0.0,
+        ..Default::default()
+    }
+}
+
+fn inset(rect: Rect, x: f64, y: f64) -> Rect {
+    Rect {
+        x: rect.x + x,
+        y: rect.y + y,
+        width: (rect.width - x * 2.0).max(0.0),
+        height: (rect.height - y * 2.0).max(0.0),
+    }
+}
+
+fn body_style(t: &GeistTokens) -> TextStyle {
+    TextStyle::new(14.0, GeistTokens::rgb(t.fg)).line_height(1.5)
+}
+
+fn message_width(width: f64, role: &str) -> f64 {
+    if role == "user" {
+        (width * 0.86 - MESSAGE_PADDING * 2.0).max(1.0)
+    } else {
+        width
+    }
+}
+
+fn empty_title_rect(rect: Rect) -> Rect {
+    Rect {
+        y: rect.y + ((rect.height - 90.0) * 0.5).max(0.0),
+        height: rect.height.min(34.0),
+        ..rect
+    }
+}
+
+fn caption(
+    id: NodeId,
+    label: impl Into<Cow<'static, str>>,
+    layout: taffy::Style,
+    color: Color,
+    size: f32,
+    weight: u16,
+) -> PartSpec {
+    let label = label.into();
+    let style = TextStyle::new(size, GeistTokens::rgb(color))
+        .weight(weight)
+        .overflow(TextOverflow::Ellipsis);
+    PartSpec::new(id)
+        .layout(layout)
+        .render_slot(move |cx, rect, _| {
+            cx.draw_text_left_cow(
+                Rect {
+                    height: (f64::from(size) * 1.6).min(rect.height),
+                    ..rect
+                },
+                label.clone(),
+                style,
+            );
+        })
+}
+
+fn control_label_inset(has_icon: bool) -> f32 {
+    if has_icon {
+        CONTROL_PADDING * 2.0 + CONTROL_ICON_SIZE
+    } else {
+        CONTROL_PADDING
+    }
+}
+
+fn control_label_style(color: Color) -> TextStyle {
+    TextStyle::new(12.0, GeistTokens::rgb(color))
+        .weight(600)
+        .overflow(TextOverflow::Ellipsis)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn control(
+    button: &Button,
+    label: impl Into<Cow<'static, str>>,
+    icon: Option<&SvgIcon>,
+    icon_only: bool,
+    selected: bool,
+    primary: bool,
+    layout: taffy::Style,
+    t: &GeistTokens,
+) -> PartSpec {
+    let label = label.into();
+    let t = *t;
+    let icon = icon.cloned();
+    let base = BoxStyle::new().radius(8.0);
+    let base = if primary {
+        base.bg(t.primary_bg)
+    } else if selected {
+        base.bg(t.surface_active)
+    } else {
+        base
+    };
+    let style = Style::new()
+        .base(base)
+        .when(
+            PartStateFlags::HOVER,
+            BoxStyle::new().bg(if primary {
+                t.primary_hover
+            } else {
+                t.surface_hover
+            }),
+        )
+        .when(
+            PartStateFlags::PRESSED,
+            BoxStyle::new().bg(if primary {
+                t.fg_muted
+            } else {
+                t.surface_active
+            }),
+        )
+        .when(
+            PartStateFlags::FOCUS_VISIBLE,
+            BoxStyle::new().focus_ring(1.0, 1.0, t.ring),
+        )
+        .when(
+            PartStateFlags::DISABLED,
+            BoxStyle::new().bg(if primary {
+                t.surface_disabled
+            } else {
+                t.surface
+            }),
+        );
+    let mut semantics = button.semantics_node(label.clone(), Rect::default());
+    if button.id().0 >= RECENT_BASE {
+        semantics = semantics.with_pressed(if selected {
+            CheckedState::Checked
+        } else {
+            CheckedState::Unchecked
+        });
+    }
+    PartSpec::new(button.id())
+        .layout(layout)
+        .interactive(!button.is_disabled())
+        .cursor(CursorIcon::Pointer)
+        .state(
+            PartState::new()
+                .with_flag(PartStateFlags::PRESSED, button.is_pressed())
+                .with_flag(PartStateFlags::DISABLED, button.is_disabled()),
+        )
+        .semantics(semantics)
+        .style(style)
+        .render_slot(move |cx, rect, state| {
+            let fg = if state.flags.contains(PartStateFlags::DISABLED) {
+                t.fg_disabled
+            } else if primary {
+                t.primary_fg
+            } else {
+                t.fg
+            };
+            let has_icon = icon.is_some();
+            if let Some(icon) = &icon {
+                let icon_size = f64::from(CONTROL_ICON_SIZE);
+                cx.draw_svg(
+                    Rect {
+                        x: rect.x
+                            + if icon_only {
+                                (rect.width - icon_size) * 0.5
+                            } else {
+                                f64::from(CONTROL_PADDING)
+                            },
+                        y: rect.y + (rect.height - icon_size) * 0.5,
+                        width: icon_size,
+                        height: icon_size,
+                    },
+                    icon.clone(),
+                    fg,
+                );
+            }
+            if !icon_only {
+                let style = control_label_style(fg);
+                if primary {
+                    cx.draw_text_centered(rect, &label, style);
+                } else {
+                    let pad = f64::from(control_label_inset(has_icon));
+                    cx.draw_text_left_cow(
+                        Rect {
+                            x: rect.x + pad,
+                            y: rect.y + (rect.height - 18.0) * 0.5,
+                            width: (rect.width - pad - f64::from(CONTROL_PADDING)).max(0.0),
+                            height: 18.0,
+                        },
+                        label.clone(),
+                        style,
+                    );
+                }
+            }
+        })
+}
