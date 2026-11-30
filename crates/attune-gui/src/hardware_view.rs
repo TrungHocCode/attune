@@ -5,7 +5,7 @@ use uicraft::prelude::*;
 
 use crate::ui::button::button_part;
 use crate::ui::description_list::{
-    DescriptionListRows, DescriptionOverflow, description_list_container_part,
+    description_list_container_part, DescriptionListRows, DescriptionOverflow,
 };
 use crate::ui::tokens::GeistTokens;
 

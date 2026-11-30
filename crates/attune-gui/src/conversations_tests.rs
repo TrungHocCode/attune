@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use uicraft::prelude::*;
 
-use super::{AttuneGuiApp, ID_NAV_HARDWARE, Tab};
+use super::{AttuneGuiApp, Tab, ID_NAV_HARDWARE};
 use crate::conversation_sessions::Sessions;
-use crate::conversations_view::{EDITOR, MODEL, NEW_CHAT, SEND, recent_id};
+use crate::conversations_view::{recent_id, EDITOR, MODEL, NEW_CHAT, SEND};
 
 #[test]
 fn chat_without_a_managed_server_keeps_the_draft() {
@@ -136,15 +136,13 @@ fn conversation_stream_stops_and_reopens_with_draft_and_context() {
 
     harness.send_ime_preedit("Xin");
     harness.press_key(Key::Enter);
-    assert!(
-        harness
-            .app()
-            .conversations
-            .sessions
-            .current()
-            .messages
-            .is_empty()
-    );
+    assert!(harness
+        .app()
+        .conversations
+        .sessions
+        .current()
+        .messages
+        .is_empty());
     harness.send_ime_commit("Xin chào");
     harness.press_key_with(
         Key::Enter,

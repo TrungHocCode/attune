@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use attune_hal::HardwareInfo;
-use attune_serve::{ServeDevice, ShutdownSignal, launch_local};
+use attune_serve::{launch_local, ServeDevice, ShutdownSignal};
 use uicraft::behaviors::{PopupOptions, PopupSide};
 use uicraft::prelude::*;
 
@@ -1042,7 +1042,11 @@ fn profile_card_layout(gap: f32, padding: f32) -> taffy::Style {
 }
 
 fn on_off(enabled: bool) -> &'static str {
-    if enabled { "on" } else { "off" }
+    if enabled {
+        "on"
+    } else {
+        "off"
+    }
 }
 
 fn serve_command(path: &Path, device: ServeDevice) -> String {

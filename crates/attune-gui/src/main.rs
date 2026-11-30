@@ -21,19 +21,19 @@ use attune_hal::HardwareInfo;
 use uicraft::prelude::*;
 
 use crate::conversation_sessions::WAKE_CHAT;
-use crate::conversations_view::{ConversationsView, MODEL, Route};
+use crate::conversations_view::{ConversationsView, Route, MODEL};
 use crate::hardware_view::{HardwareView, ID_BTN_REDETECT};
-use crate::models_view::{ID_MODELS_GRID, ID_MODELS_SCROLLBAR, ModelsState};
-use crate::serve_view::{MODEL_POPUP, MODEL_POPUP_ROOT, ServeView, WAKE_SERVE};
-use crate::tune_view::{ID_PROFILES_TAB, ID_TUNE_MODEL, ID_TUNE_THIS_MODEL, TuneView, WAKE_TUNE};
+use crate::models_view::{ModelsState, ID_MODELS_GRID, ID_MODELS_SCROLLBAR};
+use crate::serve_view::{ServeView, MODEL_POPUP, MODEL_POPUP_ROOT, WAKE_SERVE};
+use crate::tune_view::{TuneView, ID_PROFILES_TAB, ID_TUNE_MODEL, ID_TUNE_THIS_MODEL, WAKE_TUNE};
 use crate::ui::badge::badge_part;
 use crate::ui::button::button_part;
 use crate::ui::description_list::DescriptionListRows;
 use crate::ui::resizable::resizable_overlay_handle_part;
 use crate::ui::sidebar::{
-    SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, sidebar_container_part_with_width,
-    sidebar_nav_tablist_part, sidebar_section_header_part, sidebar_tab_item_part,
-    sidebar_toggle_button_part,
+    sidebar_container_part_with_width, sidebar_nav_tablist_part, sidebar_section_header_part,
+    sidebar_tab_item_part, sidebar_toggle_button_part, SIDEBAR_COLLAPSED_WIDTH,
+    SIDEBAR_EXPANDED_WIDTH,
 };
 use crate::ui::tokens::GeistTokens;
 
@@ -1389,7 +1389,7 @@ mod tests {
 
     #[test]
     fn sidebar_is_borderless_and_models_header_shares_the_table_surface() {
-        use crate::models_view::{ID_MODELS_GRID, ID_MODELS_GRID_HDR, encode_cell_id};
+        use crate::models_view::{encode_cell_id, ID_MODELS_GRID, ID_MODELS_GRID_HDR};
         use uicraft::runtime::SoftwareRenderer;
 
         let viewport = Size {
@@ -1659,7 +1659,7 @@ mod tests {
     #[test]
     fn models_grid_draws_single_dividers_and_fits_the_last_visible_row() {
         use crate::models_view::{
-            ID_MODELS_GRID, ID_MODELS_GRID_HDR, ID_MODELS_SEARCH, encode_cell_id,
+            encode_cell_id, ID_MODELS_GRID, ID_MODELS_GRID_HDR, ID_MODELS_SEARCH,
         };
         use uicraft::runtime::SoftwareRenderer;
 
@@ -1755,8 +1755,8 @@ mod tests {
     #[test]
     fn models_scrollbar_drags_the_grid_to_the_last_row() {
         use crate::models_view::{
-            ID_MODELS_GRID, ID_MODELS_GRID_HDR, ID_MODELS_SCROLLBAR, ID_MODELS_SEARCH,
-            encode_cell_id,
+            encode_cell_id, ID_MODELS_GRID, ID_MODELS_GRID_HDR, ID_MODELS_SCROLLBAR,
+            ID_MODELS_SEARCH,
         };
         use uicraft::runtime::SoftwareRenderer;
 
@@ -1826,12 +1826,10 @@ mod tests {
             CursorIcon::Grab
         );
         harness.pointer_down(center);
-        assert!(
-            harness
-                .window_cx(WindowId::PRIMARY)
-                .expect("window")
-                .is_pointer_captured()
-        );
+        assert!(harness
+            .window_cx(WindowId::PRIMARY)
+            .expect("window")
+            .is_pointer_captured());
         harness.move_pointer(top);
         assert_eq!(
             harness.app().cursor_for(harness.hovered(), true),
@@ -1862,12 +1860,10 @@ mod tests {
         assert_eq!(grid.scroll_offset().y, grid.max_scroll_y());
 
         harness.pointer_up(still_below);
-        assert!(
-            !harness
-                .window_cx(WindowId::PRIMARY)
-                .expect("window")
-                .is_pointer_captured()
-        );
+        assert!(!harness
+            .window_cx(WindowId::PRIMARY)
+            .expect("window")
+            .is_pointer_captured());
         assert_ne!(harness.app().hovered, Some(ID_MODELS_SCROLLBAR));
         assert_eq!(
             harness.app().cursor_for(harness.app().hovered, false),
@@ -1886,12 +1882,10 @@ mod tests {
         assert_eq!(harness.app().models.grid.scroll_offset().y, 0.0);
 
         harness.pointer_down(center);
-        assert!(
-            harness
-                .window_cx(WindowId::PRIMARY)
-                .expect("window")
-                .is_pointer_captured()
-        );
+        assert!(harness
+            .window_cx(WindowId::PRIMARY)
+            .expect("window")
+            .is_pointer_captured());
         harness.press_key_with(
             Key::Character("1".to_string()),
             Modifiers {
@@ -1901,12 +1895,10 @@ mod tests {
             },
         );
         assert_eq!(harness.app().active_tab, Tab::Hardware);
-        assert!(
-            !harness
-                .window_cx(WindowId::PRIMARY)
-                .expect("window")
-                .is_pointer_captured()
-        );
+        assert!(!harness
+            .window_cx(WindowId::PRIMARY)
+            .expect("window")
+            .is_pointer_captured());
         assert!(audit_semantics_tree(&harness.semantics().expect("semantics")).is_empty());
         harness.pointer_up(center);
 
@@ -2319,11 +2311,9 @@ mod tests {
                             Some((text.clone(), x, y, in_table, glyph))
                         })
                         .collect();
-                    assert!(
-                        current
-                            .iter()
-                            .any(|(_, _, _, in_table, glyph)| !in_table && glyph.is_some())
-                    );
+                    assert!(current
+                        .iter()
+                        .any(|(_, _, _, in_table, glyph)| !in_table && glyph.is_some()));
                     if !previous.is_empty() {
                         assert_eq!(current.len(), previous.len());
                         for ((text, old_x, old_y, _, old_glyph), (_, x, y, in_table, glyph)) in
@@ -2368,8 +2358,8 @@ mod tests {
     #[test]
     fn models_tab_recommends_filters_sorts_and_passes_wai_aria() {
         use crate::models_view::{
-            ID_MODELS_ALL_QUANTS, ID_MODELS_DEV_CPU, ID_MODELS_FILE_LIST, ID_MODELS_FITS_ONLY,
-            ID_MODELS_GRID, ID_MODELS_META_LIST, ID_MODELS_SEARCH, encode_cell_id,
+            encode_cell_id, ID_MODELS_ALL_QUANTS, ID_MODELS_DEV_CPU, ID_MODELS_FILE_LIST,
+            ID_MODELS_FITS_ONLY, ID_MODELS_GRID, ID_MODELS_META_LIST, ID_MODELS_SEARCH,
         };
         use attune_tune::Device;
 
@@ -2417,13 +2407,11 @@ mod tests {
         harness.type_text("qwen3");
         let after_search = harness.app().models.visible_count();
         assert!(after_search > 0 && after_search <= before_search);
-        assert!(
-            harness
-                .app()
-                .models
-                .selected_row()
-                .is_some_and(|r| r.model_id.contains("qwen3"))
-        );
+        assert!(harness
+            .app()
+            .models
+            .selected_row()
+            .is_some_and(|r| r.model_id.contains("qwen3")));
 
         // Switch device to CPU & toggle filters
         harness.click_node(ID_MODELS_DEV_CPU);

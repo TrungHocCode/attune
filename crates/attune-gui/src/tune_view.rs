@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use attune_estimate::{Quant, model::registry::Catalog};
+use attune_estimate::{model::registry::Catalog, Quant};
 use attune_tune::{Device, Objective};
 use uicraft::prelude::*;
 
@@ -1563,12 +1563,10 @@ mod tests {
         assert_eq!(anchor.expanded, Some(true));
         assert_eq!(anchor.controls, [MODEL_POPUP]);
         assert_eq!(tree.focused, Some(first.id));
-        assert!(
-            !tree
-                .nodes
-                .iter()
-                .any(|node| matches!(node.label.as_ref(), "Start model" | "Start on CPU"))
-        );
+        assert!(!tree
+            .nodes
+            .iter()
+            .any(|node| matches!(node.label.as_ref(), "Start model" | "Start on CPU")));
         let popup_hugs_trigger = |tree: &SemanticsTree| {
             let trigger = tree.find(MODEL).unwrap().bounds;
             let popup = tree.find(MODEL_POPUP).unwrap().bounds;
@@ -1711,13 +1709,11 @@ mod tests {
         assert!(audit_semantics_tree(&tree).is_empty(), "{:?}", tree.audit());
 
         harness.click_node(ID_TUNE_ADVANCED);
-        assert!(
-            harness
-                .semantics()
-                .expect("semantics")
-                .find(ADVANCED_FIELDS[0])
-                .is_some()
-        );
+        assert!(harness
+            .semantics()
+            .expect("semantics")
+            .find(ADVANCED_FIELDS[0])
+            .is_some());
         harness.click_node(ID_TUNE_ADVANCED);
         let app = harness.app_mut();
         app.tune.select_catalog("smollm2-135m-instruct", "q4_k_m");
@@ -1736,12 +1732,10 @@ mod tests {
             .ranking
             .as_ref()
             .expect("completed estimate");
-        assert!(
-            ranking
-                .configs
-                .iter()
-                .all(|entry| entry.fits && !entry.verified)
-        );
+        assert!(ranking
+            .configs
+            .iter()
+            .all(|entry| entry.fits && !entry.verified));
         let document = ranking
             .profile(1, "Test profile")
             .expect("selected configuration");
@@ -1819,13 +1813,11 @@ mod tests {
             serde_json::from_str(harness.clipboard_text().unwrap()).unwrap();
         assert_eq!(json["load_config"]["n_gpu_layers"], 1);
         harness.click_node(BACK);
-        assert!(
-            harness
-                .semantics()
-                .unwrap()
-                .find(ID_PROFILE_TABLE)
-                .is_some()
-        );
+        assert!(harness
+            .semantics()
+            .unwrap()
+            .find(ID_PROFILE_TABLE)
+            .is_some());
         std::fs::remove_file(path).expect("remove test profile");
     }
 }

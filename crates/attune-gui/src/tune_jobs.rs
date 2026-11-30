@@ -5,21 +5,21 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use attune_bench::bandwidth::{BandwidthConfig, read_bandwidth};
+use attune_bench::bandwidth::{read_bandwidth, BandwidthConfig};
 use attune_bench::e2e::{DEFAULT_GEN_TOKENS, DEFAULT_PROMPT_TOKENS};
 use attune_estimate::model::registry::CatalogModel;
 use attune_estimate::{
-    GPU_DECODE_EFFICIENCY, HwInputs, Quant, default_compute_buffer_bytes, gpu_bandwidth_gbps,
-    host_resident_bytes, kv_bytes_per_token, max_gpu_layers, moe_active_params_for_arch,
-    probe_gguf_file, vram_needed_bytes,
+    default_compute_buffer_bytes, gpu_bandwidth_gbps, host_resident_bytes, kv_bytes_per_token,
+    max_gpu_layers, moe_active_params_for_arch, probe_gguf_file, vram_needed_bytes, HwInputs,
+    Quant, GPU_DECODE_EFFICIENCY,
 };
-use attune_hal::{HardwareInfo, cpu::theoretical_fp32_gflops};
-use attune_profile::{ModelSource, Profile, migrate_value};
+use attune_hal::{cpu::theoretical_fp32_gflops, HardwareInfo};
+use attune_profile::{migrate_value, ModelSource, Profile};
 use attune_tune::export::hardware_fingerprint_with_gpu;
 use attune_tune::{
-    Device, GPU_PREFILL_TFLOPS, GpuTarget, Objective, ProfileInputs, RankedConfig, ThreadShape,
-    TuneModel, expand_full_grid_with_quants, from_best, prune, rank_by_estimate, run_verify_topk,
-    select_configs,
+    expand_full_grid_with_quants, from_best, prune, rank_by_estimate, run_verify_topk,
+    select_configs, Device, GpuTarget, Objective, ProfileInputs, RankedConfig, ThreadShape,
+    TuneModel, GPU_PREFILL_TFLOPS,
 };
 
 const MAX_CONFIGS: usize = 64;
@@ -452,7 +452,7 @@ impl Ranking {
 }
 
 fn resolve_cpu_verify_cli() -> Option<PathBuf> {
-    use attune_bench::llama::{ENV_LLAMA_CLI, resolve_llama_cli};
+    use attune_bench::llama::{resolve_llama_cli, ENV_LLAMA_CLI};
 
     if std::env::var(ENV_LLAMA_CLI).is_ok_and(|value| !value.trim().is_empty()) {
         return resolve_llama_cli(None).ok();

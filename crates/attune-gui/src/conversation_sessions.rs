@@ -2,7 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 
 use attune_serve::{ChatCancellation, ChatClient, ChatDelta, ChatStats, Message, ServeError};
 use serde::{Deserialize, Serialize};

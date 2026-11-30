@@ -4,20 +4,20 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::path::PathBuf;
 
-use attune_estimate::model::registry::{Catalog, CatalogFile, CatalogModel, load_catalog};
-use attune_estimate::{GPU_DECODE_EFFICIENCY, HwInputs, gpu_bandwidth_gbps};
+use attune_estimate::model::registry::{load_catalog, Catalog, CatalogFile, CatalogModel};
+use attune_estimate::{gpu_bandwidth_gbps, HwInputs, GPU_DECODE_EFFICIENCY};
 use attune_hal::{GpuDevice, HardwareInfo};
-use attune_tune::recommend::{RecommendOptions, RecommendRow, Verdict, catalog_rows, recommend};
-use attune_tune::{Device, GPU_PREFILL_TFLOPS, GpuTarget};
+use attune_tune::recommend::{catalog_rows, recommend, RecommendOptions, RecommendRow, Verdict};
+use attune_tune::{Device, GpuTarget, GPU_PREFILL_TFLOPS};
 use uicraft::behaviors::DragBehavior;
 use uicraft::prelude::*;
 
 use crate::ui::data_grid::{
-    DataGridCellOverflow, data_grid_cell_part, data_grid_column_header_part,
-    data_grid_sortable_column_header_parts, paint_data_grid_dividers,
+    data_grid_cell_part, data_grid_column_header_part, data_grid_sortable_column_header_parts,
+    paint_data_grid_dividers, DataGridCellOverflow,
 };
 use crate::ui::description_list::{
-    DescriptionListRows, DescriptionOverflow, description_list_container_part,
+    description_list_container_part, DescriptionListRows, DescriptionOverflow,
 };
 use crate::ui::input::input_part;
 use crate::ui::segmented_control::segmented_item_part;
