@@ -274,7 +274,18 @@ fn install_plan(
             }
         }
     }
-    preferred.ok_or_else(|| anyhow!("the llama.cpp plan had no builds"))
+    let preferred = preferred.ok_or_else(|| anyhow!("the llama.cpp plan had no builds"))?;
+    let ready: Vec<&str> = variants
+        .iter()
+        .filter(|variant| {
+            installed_variant_binary(home, &pin.tag, variant, "llama-server").is_some()
+        })
+        .map(String::as_str)
+        .collect();
+    if !ready.is_empty() {
+        println!("llama.cpp {} ready: {}", pin.tag, ready.join(", "));
+    }
+    Ok(preferred)
 }
 
 /// Make sure the builds `attune run --device` needs are installed, with the

@@ -39,7 +39,7 @@ use attune_tune::{
     VerifyGpu,
 };
 
-use super::model::{as_gguf_path, resolve_model, ModelResolution};
+use super::model::{as_gguf_path, resolve_model, ArchOverrides, ModelResolution};
 
 /// Which device `attune tune` should plan for.
 ///
@@ -100,7 +100,7 @@ const CLOCK_FALLBACK_WARNING: &str =
 
 /// Warning attached when transient available RAM would prune every candidate.
 const TOTAL_RAM_FALLBACK_WARNING: &str =
-    "available RAM can hold no candidate; planning against total RAM — runtime may still OOM";
+    "available RAM can hold no candidate; planning against total RAM — runtime may still OOM. Pass --max-ram to pin a budget.";
 
 /// Verify-mode knobs from the CLI. Grouped so [`run`] does not keep growing
 /// one positional argument per flag.
@@ -123,6 +123,8 @@ pub struct VerifyArgs<'a> {
 pub struct RecommendArgs<'a> {
     /// `--max-ram`: budget to plan against instead of available RAM.
     pub max_ram: Option<&'a str>,
+    /// `--min-params`: keep only models at or above this size.
+    pub min_params: Option<&'a str>,
     /// `--all`: every model and quant, not just the picks.
     pub all: bool,
     /// `--refresh-catalog`: fetch the catalog even when the cache is fresh.
@@ -140,6 +142,8 @@ pub struct TuneOptions<'a> {
     pub params: Option<&'a str>,
     /// `--arch`: architecture hint for `--params`.
     pub arch: Option<&'a str>,
+    /// `--layers`/`--kv-heads`/`--head-dim` explicit KV geometry.
+    pub arch_overrides: ArchOverrides,
     /// `--quant`: quant(s) to plan for.
     pub quant: &'a str,
     /// `--objective`: ranking objective.
@@ -673,6 +677,7 @@ fn render_table(
         "Inputs: {:.1} GB/s, {:.1} GFLOPS | Objective: {}",
         report.bw_gbps, report.gflops, report.objective
     );
+    let _ = writeln!(out, "Engine:  {}", super::engine_label());
     match (report.avail_bytes, total_ram_fallback) {
         (Some(ram), true) => {
             let _ = writeln!(
@@ -906,6 +911,18 @@ fn render_table(
             "Showing the top {shown} of {total} configs; pass --verbose to see all ranked configs and scores."
         );
     }
+    let _ = writeln!(
+        out,
+        "GPU x/y: x offloaded / y offloadable layers (blocks + output layer)."
+    );
+    let _ = writeln!(
+        out,
+        "Stars: one * per 20th percentile of the ranked set (5 = best)."
+    );
+    let _ = writeln!(
+        out,
+        "TTFT: prefill of {PROMPT_TOKENS} prompt tokens. KV is the cache type; with Arch unknown the estimate omits KV traffic."
+    );
     if verbose {
         if let Some(gpu) = gpu.filter(|_| report.configs.iter().any(|r| r.device == Device::Gpu)) {
             push_vram_margins(&mut out, report, resolution, gpu, n_layers, shown);
@@ -932,6 +949,77 @@ fn render_table(
         let _ = writeln!(out, "Warning:     {warning}");
     }
     out
+}
+
+/// The error when pruning leaves no candidate: name the constraint that
+/// actually bound instead of a static list every user sees.
+///
+/// `--max-configs` is only mentioned when the cap really dropped a config;
+/// suggesting it for an all-OOM grid would be misleading because raising the
+/// cap cannot make a non-fitting config fit.
+fn prune_failure_message(
+    pruned: &[(TuneConfig, PruneReason)],
+    cap_from_expand: usize,
+    ram_pinned: bool,
+) -> String {
+    let ram_hint = if ram_pinned {
+        "raise --max-ram"
+    } else {
+        "pass --max-ram to pin the budget"
+    };
+    let mut oom = 0;
+    let mut ctx = 0;
+    let mut threads = 0;
+    let mut cap = cap_from_expand;
+    for (_, reason) in pruned {
+        match reason {
+            PruneReason::Oom => oom += 1,
+            PruneReason::CtxOverflow => ctx += 1,
+            PruneReason::TooManyThreads => threads += 1,
+            PruneReason::OverCap => cap += 1,
+        }
+    }
+    let total = oom + ctx + threads + cap;
+    let (binding, count) = [
+        ("RAM", oom),
+        ("context", ctx),
+        ("threads", threads),
+        ("cap", cap),
+    ]
+    .into_iter()
+    .max_by_key(|(_, count)| *count)
+    .unwrap_or(("RAM", 0));
+
+    let mut hint = if count == 0 {
+        "try a smaller --quant or a lower context".to_string()
+    } else if count == total {
+        match binding {
+            "context" => "every candidate's context window is below prompt + gen tokens; \
+                          lower --prompt-tokens/--gen-tokens or raise the context"
+                .to_string(),
+            "threads" => "every candidate asks for more threads than the physical core count; \
+                          use at most the physical cores"
+                .to_string(),
+            "cap" => "the --max-configs cap kept no candidate; raise it".to_string(),
+            _ => {
+                format!("RAM holds no candidate: {ram_hint}, use a smaller --quant, or lower --ctx")
+            }
+        }
+    } else if binding == "cap" {
+        format!(
+            "{count} of {total} candidates were pruned by the --max-configs cap; \
+             raise --max-configs to keep more candidates"
+        )
+    } else {
+        format!(
+            "{count} of {total} candidates were pruned by {binding}; {ram_hint} and try a \
+             smaller --quant or a lower --ctx"
+        )
+    };
+    if cap > 0 && binding != "cap" {
+        hint.push_str("; raise --max-configs to keep more candidates");
+    }
+    format!("every candidate config was pruned ({total} total): {hint}")
 }
 
 /// The one-line prune summary shown before the table (verbose only).
@@ -1099,6 +1187,7 @@ fn llama_explicit(path: Option<&Path>) -> Result<Option<&str>> {
 /// the tuning knobs before they are used.
 pub fn run_recommend(
     max_ram: Option<&str>,
+    min_params: Option<&str>,
     all: bool,
     refresh_catalog: bool,
     device: TuneDevice,
@@ -1108,6 +1197,7 @@ pub fn run_recommend(
         model: None,
         params: None,
         arch: None,
+        arch_overrides: ArchOverrides::default(),
         quant: RECOMMEND_QUANT,
         objective: RECOMMEND_OBJECTIVE,
         bandwidth_gbps: None,
@@ -1129,6 +1219,7 @@ pub fn run_recommend(
         calibrate: false,
         recommend: RecommendArgs {
             max_ram,
+            min_params,
             all,
             refresh_catalog,
         },
@@ -1143,6 +1234,7 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
         model,
         params,
         arch,
+        arch_overrides,
         quant,
         objective,
         bandwidth_gbps,
@@ -1166,6 +1258,11 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
         .max_ram
         .map(super::recommend::parse_size)
         .transpose()?;
+    let min_params = recommend_args
+        .min_params
+        .map(attune_estimate::parse_params)
+        .transpose()
+        .map_err(|err| anyhow!("{err}"))?;
     if max_configs == 0 {
         return Err(anyhow!("--max-configs must be > 0"));
     }
@@ -1207,7 +1304,14 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
     let resolution = if recommend_mode {
         None
     } else {
-        Some(resolve_model(model, params, arch, false, Some(quants[0]))?)
+        Some(resolve_model(
+            model,
+            params,
+            arch,
+            arch_overrides,
+            false,
+            Some(quants[0]),
+        )?)
     };
     if verify.enabled && verify_model.is_none() {
         let Some(source) = resolution.as_ref().and_then(|r| r.source.as_ref()) else {
@@ -1286,6 +1390,7 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
             hw,
             avail_bytes.or(total_bytes).unwrap_or(0.0),
             max_ram,
+            min_params,
             recommend_args.all,
             recommend_args.refresh_catalog,
             json,
@@ -1354,19 +1459,20 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
     let (mut kept, mut pruned) = prune(
         &grid,
         &model,
-        avail_bytes.unwrap_or(0.0),
+        max_ram.or(avail_bytes).unwrap_or(0.0),
         PROMPT_TOKENS,
         GEN_TOKENS,
         physical_cores,
         max_configs,
     );
-    let mut effective_avail = avail_bytes;
+    let mut effective_avail = max_ram.or(avail_bytes);
     let mut total_ram_fallback = false;
     // A busy machine can report almost no *available* RAM even though the
     // model would fit once the user frees memory. If the OOM check would drop
     // every candidate, plan against total RAM instead and say so loudly rather
-    // than returning an empty table.
-    if kept.is_empty() {
+    // than returning an empty table. A `--max-ram` budget is a deliberate pin,
+    // so it never falls back to total RAM.
+    if kept.is_empty() && max_ram.is_none() {
         if let Some(total) =
             total_bytes.filter(|total| avail_bytes.is_none_or(|avail| *total > avail))
         {
@@ -1389,8 +1495,8 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
     }
     if kept.is_empty() {
         return Err(anyhow!(
-            "every candidate config was pruned ({} before the cap); try a smaller --quant, a lower context, or a larger --max-configs",
-            grid.len().saturating_add(cap_from_expand)
+            "{}",
+            prune_failure_message(&pruned, cap_from_expand, max_ram.is_some())
         ));
     }
 
@@ -1972,7 +2078,9 @@ mod tests {
         use attune_estimate::model::registry::{parse_catalog, SNAPSHOT};
         let catalog = parse_catalog(SNAPSHOT).expect("snapshot");
         let model = catalog.find("qwen3-4b-instruct-2507").expect("id");
-        let resolution = resolve_catalog_model(model, Some(Quant::Q4_K_M)).expect("resolve");
+        let resolution =
+            resolve_catalog_model(model, ArchOverrides::default(), Some(Quant::Q4_K_M))
+                .expect("resolve");
         let file = model.file_for(Quant::Q4_K_M).expect("file");
         assert_eq!(resolution.weight_bytes, Some(file.size));
         assert_eq!(resolution.params, model.params);
@@ -1996,7 +2104,7 @@ mod tests {
             model.files.iter().any(|file| file.quant == Quant::Q8_0),
             "the snapshot must keep a q8_0 file for this test"
         );
-        let err = resolve_catalog_model(&model, Some(Quant::Q4_K_M))
+        let err = resolve_catalog_model(&model, ArchOverrides::default(), Some(Quant::Q4_K_M))
             .expect_err("no q4_k_m file")
             .to_string();
         assert!(err.contains("q8_0"), "{err}");
@@ -2033,6 +2141,46 @@ mod tests {
                     .is_some_and(|token| token.parse::<usize>().is_ok())
             })
             .count()
+    }
+
+    #[test]
+    fn prune_failure_names_the_reason_not_a_static_knob_list() {
+        let config = TuneConfig::new(Quant::Q4_K_M, 2048, 4, 512, Quant::Fp16);
+        let oom = prune_failure_message(
+            &[
+                (config.clone(), PruneReason::Oom),
+                (config.clone(), PruneReason::Oom),
+            ],
+            0,
+            false,
+        );
+        assert!(oom.contains("--max-ram"), "{oom}");
+        assert!(oom.contains("smaller --quant"), "{oom}");
+        assert!(!oom.contains("--max-configs"), "{oom}");
+
+        let threads =
+            prune_failure_message(&[(config.clone(), PruneReason::TooManyThreads)], 0, false);
+        assert!(threads.contains("physical core"), "{threads}");
+        assert!(!threads.contains("--max-ram"), "{threads}");
+
+        // The cap is only named when it actually dropped a config.
+        let capped = prune_failure_message(&[(config, PruneReason::Oom)], 3, false);
+        assert!(capped.contains("--max-configs"), "{capped}");
+    }
+
+    #[test]
+    fn table_legend_explains_gpu_stars_ttft_and_kv() {
+        let report = gpu_report_for("m");
+        let res = resolution("m", None);
+        let text = render_human(&report, &res, false, None, Some(36), None, &[], 0, false);
+        assert!(text.contains("GPU x/y:"), "{text}");
+        assert!(text.contains("offloadable layers"), "{text}");
+        assert!(text.contains("Stars: one *"), "{text}");
+        assert!(
+            text.contains("TTFT: prefill of 512 prompt tokens"),
+            "{text}"
+        );
+        assert!(text.contains("with Arch unknown"), "{text}");
     }
 
     #[test]

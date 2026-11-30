@@ -31,7 +31,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use attune_bench::bandwidth::{FullBandwidthResult, ReadResult};
 use attune_bench::e2e::{preflight, run_e2e, E2eConfig, E2eResult};
 use attune_bench::flops::{FlopsResult, WARMUP_PASSES as FLOPS_WARMUP_PASSES};
@@ -502,6 +502,12 @@ fn json_envelope_with_model(
 /// so the save path does not duplicate any envelope-building logic.
 fn write_json_value(path: &Path, value: &serde_json::Value) -> Result<()> {
     let pretty = serde_json::to_string_pretty(value)?;
+    if path.is_dir() {
+        return Err(anyhow!(
+            "failed to save report to {}: path is a directory (pass a file name, e.g. report.json)",
+            path.display()
+        ));
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -509,7 +515,7 @@ fn write_json_value(path: &Path, value: &serde_json::Value) -> Result<()> {
         }
     }
     std::fs::write(path, pretty)
-        .with_context(|| format!("failed to write report to {}", path.display()))?;
+        .with_context(|| format!("failed to save report to {}", path.display()))?;
     Ok(())
 }
 
@@ -603,11 +609,15 @@ pub fn run(
     if quick {
         let report = run_quick()?;
         let bw_value = bandwidth_value(report.bandwidth.as_ref(), &report.flops);
+        let value = match probe.as_ref() {
+            None => serde_json::to_value(&report)?,
+            Some(p) => json_envelope_with_model(p, &report, bw_value.as_ref())?,
+        };
+        // Same ordering as full mode: a save failure is reported before output.
+        if let Some(path) = save {
+            write_json_value(path, &value)?;
+        }
         if json {
-            let value = match probe.as_ref() {
-                None => serde_json::to_value(&report)?,
-                Some(p) => json_envelope_with_model(p, &report, bw_value.as_ref())?,
-            };
             println!("{}", serde_json::to_string_pretty(&value)?);
         } else {
             match report.bandwidth.as_ref() {
@@ -619,13 +629,6 @@ pub fn run(
                 print_pretty_llama(p);
             }
             print_bench_next_step(has_usable_gpu());
-        }
-        if let Some(path) = save {
-            let value = match probe.as_ref() {
-                None => serde_json::to_value(&report)?,
-                Some(p) => json_envelope_with_model(p, &report, bw_value.as_ref())?,
-            };
-            write_json_value(path, &value)?;
         }
         return Ok(());
     }
@@ -729,11 +732,17 @@ pub fn run(
         (Some(e2e_block), Some(cli)) => Some(e2e_block.load_report(cli)),
         _ => None,
     };
+    let value = match load.as_ref() {
+        None => serde_json::to_value(&report)?,
+        Some(l) => json_envelope_with_model(l, &report, bw_value.as_ref())?,
+    };
+    // Save before printing: a bad `--save` path must fail without first
+    // dumping numbers, and a successful save can never turn a clean run into
+    // a post-print exit 1.
+    if let Some(path) = save {
+        write_json_value(path, &value)?;
+    }
     if json {
-        let value = match load.as_ref() {
-            None => serde_json::to_value(&report)?,
-            Some(l) => json_envelope_with_model(l, &report, bw_value.as_ref())?,
-        };
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         print_report_pretty(&report, &hw);
@@ -747,13 +756,6 @@ pub fn run(
             (None, Some(e2e_block)) => print_pretty_e2e(e2e_block),
             (None, None) => {}
         }
-    }
-    if let Some(path) = save {
-        let value = match load.as_ref() {
-            None => serde_json::to_value(&report)?,
-            Some(l) => json_envelope_with_model(l, &report, bw_value.as_ref())?,
-        };
-        write_json_value(path, &value)?;
     }
     Ok(())
 }
@@ -821,5 +823,29 @@ mod tests {
         let lines = bench_next_step(true);
         assert!(lines.iter().any(|line| line.contains("--device gpu")));
         assert!(lines.iter().any(|line| line.contains("--model <file>")));
+    }
+
+    #[test]
+    fn save_creates_nested_parents_and_refuses_a_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "attune-bench-save-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let nested = root.join("a").join("b").join("report.json");
+        write_json_value(&nested, &serde_json::json!({"ok": true})).expect("nested save");
+        assert_eq!(
+            std::fs::read_to_string(&nested).expect("read back"),
+            "{\n  \"ok\": true\n}"
+        );
+
+        let err = write_json_value(&root, &serde_json::json!({"ok": true}))
+            .expect_err("a directory is not a file target");
+        let message = err.to_string();
+        assert!(message.contains("path is a directory"), "{message}");
+        assert!(message.contains(&root.display().to_string()), "{message}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

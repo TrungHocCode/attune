@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use attune_estimate::model::generate::{
-    assemble, guard, parse_base_info, parse_model_list, parse_tree, select, BaseInfo, GenConfig,
-    HeaderFacts, ResolvedModel,
+    assemble, facts_are_reusable, guard, parse_base_info, parse_model_list, parse_tree, select,
+    BaseInfo, GenConfig, HeaderFacts, ResolvedModel,
 };
 use attune_estimate::model::gguf::{probe_gguf_prefix, GgufPrefix};
 use attune_estimate::model::registry::{parse_catalog, Catalog, CatalogArch};
@@ -46,16 +46,17 @@ fn iso8601(unix: u64) -> String {
 /// catalog, so unchanged files are not range-downloaded again.
 fn known_facts(previous: Option<&Catalog>, repo: &str, revision: &str) -> Option<HeaderFacts> {
     previous?.models.iter().find_map(|model| {
-        model
-            .files
-            .iter()
-            .any(|f| f.repo == repo && f.revision == revision)
-            .then_some(HeaderFacts {
-                params: model.params,
-                arch: model.arch,
-                ctx: model.ctx_default,
-                active_params: model.active_params,
-            })
+        (facts_are_reusable(model)
+            && model
+                .files
+                .iter()
+                .any(|f| f.repo == repo && f.revision == revision))
+        .then_some(HeaderFacts {
+            params: model.params,
+            arch: model.arch,
+            ctx: model.ctx_default,
+            active_params: model.active_params,
+        })
     })
 }
 

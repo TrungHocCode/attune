@@ -43,6 +43,7 @@ pub fn recommend_report(
     hw: HwInputs,
     avail_bytes: f64,
     max_ram: Option<f64>,
+    min_params: Option<u64>,
     device: Device,
     gpu: Option<&GpuTarget>,
 ) -> Vec<RecommendRow> {
@@ -53,6 +54,7 @@ pub fn recommend_report(
         gen_tokens: GEN_TOKENS,
         device,
         gpu: gpu.cloned(),
+        min_params: min_params.unwrap_or(0),
     };
     recommend(&catalog.models, hw, &opts)
 }
@@ -132,6 +134,7 @@ pub fn render_recommend(
             String::new()
         },
     );
+    let _ = write!(machine, " · {}", super::engine_label());
     if let Some(gpu) = gpu.filter(|_| rows.iter().any(|row| row.gpu_layers.is_some())) {
         let _ = write!(
             machine,
@@ -218,6 +221,7 @@ pub fn run(
     hw: HwInputs,
     avail_bytes: f64,
     max_ram: Option<f64>,
+    min_params: Option<u64>,
     all: bool,
     refresh_catalog: bool,
     json: bool,
@@ -225,7 +229,15 @@ pub fn run(
     gpu: Option<&GpuTarget>,
 ) -> Result<()> {
     let loaded = load_catalog(refresh_catalog);
-    let rows = recommend_report(&loaded.catalog, hw, avail_bytes, max_ram, device, gpu);
+    let rows = recommend_report(
+        &loaded.catalog,
+        hw,
+        avail_bytes,
+        max_ram,
+        min_params,
+        device,
+        gpu,
+    );
     if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
@@ -279,7 +291,7 @@ mod tests {
 
     #[test]
     fn tune_without_model_prints_recommend_table() {
-        let rows = recommend_report(&snapshot(), hw(), 9e9, None, Device::Cpu, None);
+        let rows = recommend_report(&snapshot(), hw(), 9e9, None, None, Device::Cpu, None);
         let text = render_recommend(
             &rows,
             hw(),
@@ -303,7 +315,7 @@ mod tests {
 
     #[test]
     fn max_ram_budget_is_not_labelled_free_now() {
-        let rows = recommend_report(&snapshot(), hw(), 64e9, Some(4e9), Device::Cpu, None);
+        let rows = recommend_report(&snapshot(), hw(), 64e9, Some(4e9), None, Device::Cpu, None);
         let text = render_recommend(&rows, hw(), 4e9, false, "cached 2026-11-26", false, None);
         assert!(text.contains("4.0 GB for models ·"), "{text}");
         assert!(!text.contains("(free now)"), "{text}");
@@ -347,10 +359,28 @@ mod tests {
     }
 
     #[test]
+    fn min_params_hides_smaller_tiers_before_starring() {
+        let catalog = snapshot();
+        let all = recommend_report(&catalog, hw(), 64e9, None, None, Device::Cpu, None);
+        let floor = 3_000_000_000;
+        let filtered = recommend_report(&catalog, hw(), 64e9, None, Some(floor), Device::Cpu, None);
+        assert!(
+            filtered.iter().all(|row| catalog
+                .find(&row.model_id)
+                .is_ok_and(|model| model.params >= floor)),
+            "a row below the floor survived"
+        );
+        assert!(filtered.len() < all.len());
+        assert!(filtered.iter().any(|row| row.star));
+        let text = render_recommend(&filtered, hw(), 64e9, true, "cached 2026-11-26", true, None);
+        assert!(text.contains("llama.cpp"), "{text}");
+    }
+
+    #[test]
     fn max_ram_overrides_available() {
         let catalog = snapshot();
-        let free = recommend_report(&catalog, hw(), 64e9, None, Device::Cpu, None);
-        let capped = recommend_report(&catalog, hw(), 64e9, Some(2e9), Device::Cpu, None);
+        let free = recommend_report(&catalog, hw(), 64e9, None, None, Device::Cpu, None);
+        let capped = recommend_report(&catalog, hw(), 64e9, Some(2e9), None, Device::Cpu, None);
         let id = "qwen3-4b-instruct-2507";
         let row = |rows: &[RecommendRow]| {
             rows.iter()
@@ -369,7 +399,7 @@ mod tests {
 
     #[test]
     fn default_table_shows_picks_plus_two_per_tier() {
-        let rows = recommend_report(&snapshot(), hw(), 64e9, None, Device::Cpu, None);
+        let rows = recommend_report(&snapshot(), hw(), 64e9, None, None, Device::Cpu, None);
         let body = |all: bool| {
             render_recommend(&rows, hw(), 64e9, true, "cached 2026-11-26", all, None)
                 .lines()
@@ -442,7 +472,7 @@ mod tests {
 
     #[test]
     fn nothing_fits_says_how_much_to_free() {
-        let rows = recommend_report(&snapshot(), hw(), 0.05e9, None, Device::Cpu, None);
+        let rows = recommend_report(&snapshot(), hw(), 0.05e9, None, None, Device::Cpu, None);
         let text = render_recommend(&rows, hw(), 0.05e9, true, "cached 2026-11-26", false, None);
         assert!(!text.contains("Next: attune tune --model"), "{text}");
         assert!(text.contains("Nothing fits"), "{text}");

@@ -66,6 +66,14 @@ pub enum Quant {
 /// nibbles plus one f16 scale into 18 bytes; Q4_K_M is a mixed 4/6-bit
 /// k-quant whose measured effective rate is 4.8944 bits/weight.
 ///
+/// Only formats with a single stable effective rate are ranked. IQ formats
+/// (`iq2_*`, `iq3_*`, `iq4_*`) are deliberately absent: their footprint
+/// depends on the per-tensor imatrix and the quantization mix (several
+/// sub-blocks per super-block), so one bits/param constant would be a guess.
+/// `estimate`/`tune` therefore rank the four formats below and reject the rest
+/// with the accepted list in the error; a GGUF file's real size still gives an
+/// exact decode prediction for any format.
+///
 /// **Scope:** [`Quant::bytes_per_param`] is weights only. Decode also streams
 /// the KV cache, which grows with context size. Pass an [`Arch`] to
 /// [`crate::predict_decode_tps_with_kv`] to include it; when the architecture
@@ -139,9 +147,20 @@ impl std::str::FromStr for Quant {
             "q8_0" => Ok(Self::Q8_0),
             "q4_0" => Ok(Self::Q4_0),
             "q4_k_m" => Ok(Self::Q4_K_M),
-            other => Err(EstimateError::InvalidQuant(other.to_string())),
+            other => Err(invalid_quant(other)),
         }
     }
+}
+
+/// The `InvalidQuant` payload: the rejected value plus every accepted name,
+/// mirroring [`parse_arch`] so a typo is actionable.
+fn invalid_quant(input: &str) -> EstimateError {
+    let known = BITS_PER_WEIGHT
+        .iter()
+        .map(|(quant, _)| quant.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    EstimateError::InvalidQuant(format!("{input} (known: {known})"))
 }
 
 /// Per-layer KV-cache layout for hybrid and looped stacks.
@@ -309,6 +328,39 @@ pub const ARCH_PRESETS: &[Arch] = &[
         kv_layers: None,
     },
 ];
+
+/// MoE routing facts for presets whose catalog entry may predate
+/// `active_params`.
+///
+/// `(preset, total params, active params)`. Kept beside [`ARCH_PRESETS`] so a
+/// resolve-time fallback can fill a missing catalog field from the same shape
+/// table `--arch` uses. Only sparse models belong here; every preset without an
+/// entry is dense and keeps the total count.
+pub const ARCH_PRESET_MOE: &[(&str, u64, u64)] = &[
+    // Qwen3-30B-A3B: 30.53B total, 3.35B routed per token (128 experts,
+    // 8 active, 48 layers, 768-wide experts).
+    ("qwen3-30b-a3b", 30_532_122_624, 3_353_032_704),
+];
+
+/// Active parameter count for `arch` from the preset table, when its shape
+/// (and, within 5%, its total size) matches a known sparse preset.
+///
+/// The params guard keeps a differently sized model that happens to share the
+/// 48-layer/4-KV-head/128-dim shape from being labelled MoE. Returns `None`
+/// for dense or unknown shapes.
+pub fn moe_active_params_for_arch(arch: &Arch, params: u64) -> Option<u64> {
+    let preset = ARCH_PRESETS.iter().find(|preset| {
+        preset.name == arch.name
+            || (preset.n_layer == arch.n_layer
+                && preset.n_kv_heads == arch.n_kv_heads
+                && preset.head_dim == arch.head_dim)
+    })?;
+    let (_, total, active) = ARCH_PRESET_MOE
+        .iter()
+        .find(|(name, _, _)| *name == preset.name)?;
+    let delta = params.abs_diff(*total) as f64;
+    (delta / *total as f64 <= 0.05 && *active < params).then_some(*active)
+}
 
 /// Resolve an `--arch` preset name, case-insensitively.
 ///
@@ -499,7 +551,7 @@ pub fn parse_quants(input: &str) -> Result<Vec<Quant>, EstimateError> {
     for part in input.split(',') {
         let part = part.trim();
         if part.is_empty() {
-            return Err(EstimateError::InvalidQuant(input.trim().to_string()));
+            return Err(invalid_quant(input.trim()));
         }
         let quant: Quant = part.parse()?;
         if !quants.contains(&quant) {
@@ -508,7 +560,7 @@ pub fn parse_quants(input: &str) -> Result<Vec<Quant>, EstimateError> {
     }
 
     if quants.is_empty() {
-        Err(EstimateError::InvalidQuant(input.trim().to_string()))
+        Err(invalid_quant(input.trim()))
     } else {
         Ok(quants)
     }
@@ -628,10 +680,14 @@ mod tests {
 
     #[test]
     fn quant_rejects_unknown_names() {
-        assert!(matches!(
-            "int3".parse::<Quant>(),
-            Err(EstimateError::InvalidQuant(_))
-        ));
+        let err = "int3".parse::<Quant>().expect_err("int3 is not ranked");
+        assert!(matches!(err, EstimateError::InvalidQuant(_)));
+        let message = err.to_string();
+        for name in ["fp16", "q8_0", "q4_0", "q4_k_m"] {
+            assert!(message.contains(name), "{message}");
+        }
+        let empty = parse_quants("fp16,,q8_0").expect_err("empty entry");
+        assert!(empty.to_string().contains("known:"), "{empty}");
     }
 
     #[test]
@@ -690,6 +746,31 @@ mod tests {
         assert_eq!((moe.n_layer, moe.n_kv_heads, moe.head_dim), (48, 4, 128));
         // MoE layers keep a dense KV cache: 2 × 48 × 4 × 128 × 2 B = 96 KiB.
         assert_eq!(kv_bytes_per_token(moe), 98_304.0);
+    }
+
+    #[test]
+    fn preset_moe_fallback_matches_shape_and_size_only() {
+        let moe = parse_arch("qwen3-30b-a3b").expect("preset");
+        assert_eq!(
+            moe_active_params_for_arch(moe, 30_532_122_624),
+            Some(3_353_032_704)
+        );
+        // A catalog shape ("catalog") still matches by geometry.
+        let catalog = Arch {
+            name: "catalog",
+            n_layer: 48,
+            n_kv_heads: 4,
+            head_dim: 128,
+            kv_layers: None,
+        };
+        assert_eq!(
+            moe_active_params_for_arch(&catalog, 30_532_122_624),
+            Some(3_353_032_704)
+        );
+        // A 30B dense model with the same geometry must not be relabelled.
+        assert_eq!(moe_active_params_for_arch(moe, 8_000_000_000), None);
+        let dense = parse_arch("llama-3.1-8b").expect("dense");
+        assert_eq!(moe_active_params_for_arch(dense, 8_030_000_000), None);
     }
 
     #[test]
