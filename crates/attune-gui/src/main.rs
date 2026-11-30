@@ -1656,6 +1656,13 @@ mod tests {
         }
     }
 
+    fn models_table_harness(viewport: Size) -> TestHarness<AttuneGuiApp> {
+        let mut app = AttuneGuiApp::new();
+        // Start in Models so a live bandwidth probe cannot change the rows mid-test.
+        app.set_active_tab(Tab::Models);
+        TestHarness::new(app, viewport)
+    }
+
     #[test]
     fn models_grid_draws_single_dividers_and_fits_the_last_visible_row() {
         use crate::models_view::{
@@ -1667,8 +1674,7 @@ mod tests {
             width: 1080.0,
             height: 680.0,
         };
-        let mut harness = TestHarness::new(AttuneGuiApp::new(), viewport);
-        harness.click_node(ID_NAV_MODELS);
+        let mut harness = models_table_harness(viewport);
 
         for height in [680.0, 480.0] {
             harness.resize(Size { height, ..viewport });
@@ -1764,8 +1770,7 @@ mod tests {
             width: 1080.0,
             height: 680.0,
         };
-        let mut harness = TestHarness::new(AttuneGuiApp::new(), viewport);
-        harness.click_node(ID_NAV_MODELS);
+        let mut harness = models_table_harness(viewport);
         let tree = harness.semantics().expect("semantics");
         let scrollbar = tree.find(ID_MODELS_SCROLLBAR).expect("scrollbar");
         let table = tree.find(ID_MODELS_GRID).expect("models table");
@@ -1918,8 +1923,7 @@ mod tests {
             width: 1080.0,
             height: 680.0,
         };
-        let mut harness = TestHarness::new(AttuneGuiApp::new(), viewport);
-        harness.click_node(ID_NAV_MODELS);
+        let mut harness = models_table_harness(viewport);
         harness.click_node(encode_cell_id(0, 0));
         harness.press_key(Key::Tab);
 
