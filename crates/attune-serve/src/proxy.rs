@@ -165,14 +165,15 @@ fn forward_request(mut request: Request, route: Route, state: &ProxyState) {
     }
 
     let wants_stream = route.is_post() && stream_requested(&body);
-    match forward(
+    let upstream = forward(
         state,
         route,
         request.url(),
         authorization.as_deref(),
         &body,
         wants_stream,
-    ) {
+    );
+    match upstream {
         Ok(upstream) => {
             let streamed = matches!(upstream.body, UpstreamBody::Stream(_));
             let delivery = respond(request, upstream);

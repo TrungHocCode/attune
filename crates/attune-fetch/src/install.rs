@@ -255,13 +255,12 @@ fn unpack_tar_gz(archive: &Path, into: &Path) -> Result<(), FetchError> {
         if let Some(link) = entry
             .link_name()
             .map_err(|err| archive_error(archive, err))?
+            && (link.is_absolute() || link.components().any(|c| c == Component::ParentDir))
         {
-            if link.is_absolute() || link.components().any(|c| c == Component::ParentDir) {
-                return Err(archive_error(
-                    archive,
-                    format!("link `{}` escapes the install dir", relative.display()),
-                ));
-            }
+            return Err(archive_error(
+                archive,
+                format!("link `{}` escapes the install dir", relative.display()),
+            ));
         }
         let out = into.join(&relative);
         if let Some(parent) = out.parent() {

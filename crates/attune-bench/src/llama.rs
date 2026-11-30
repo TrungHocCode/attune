@@ -702,20 +702,21 @@ fn parse_ms_and_count(line: &str) -> Option<(f64, u64)> {
     let mut after_unit = 0;
     for (idx, field) in fields.iter().enumerate() {
         let field = field.trim_end_matches(',');
-        if field.ends_with("ms") {
-            if let Ok(value) = field.trim_end_matches("ms").parse::<f64>() {
-                ms = Some(value);
-                after_unit = idx + 1;
-                break;
-            }
+        if field.ends_with("ms")
+            && let Ok(value) = field.trim_end_matches("ms").parse::<f64>()
+        {
+            ms = Some(value);
+            after_unit = idx + 1;
+            break;
         }
         // The unit sat in its own field: the number is the one before it.
-        if field == "ms" && idx > 0 {
-            if let Ok(value) = fields[idx - 1].trim_end_matches(',').parse::<f64>() {
-                ms = Some(value);
-                after_unit = idx + 1;
-                break;
-            }
+        if field == "ms"
+            && idx > 0
+            && let Ok(value) = fields[idx - 1].trim_end_matches(',').parse::<f64>()
+        {
+            ms = Some(value);
+            after_unit = idx + 1;
+            break;
         }
     }
     let ms = ms?;

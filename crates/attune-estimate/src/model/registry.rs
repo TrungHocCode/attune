@@ -259,13 +259,13 @@ pub fn parse_catalog(text: &str) -> Result<Catalog, EstimateError> {
         if model.files.is_empty() {
             return bad(format!("model `{}` has no files", model.id));
         }
-        if let Some(active) = model.active_params {
-            if active == 0 || active > model.params {
-                return bad(format!(
-                    "model `{}` has active_params {active} outside 1..={}",
-                    model.id, model.params
-                ));
-            }
+        if let Some(active) = model.active_params
+            && (active == 0 || active > model.params)
+        {
+            return bad(format!(
+                "model `{}` has active_params {active} outside 1..={}",
+                model.id, model.params
+            ));
         }
         for file in &model.files {
             if !is_sha256(&file.sha256) {
@@ -412,10 +412,10 @@ pub fn load_catalog_at(
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|meta| meta.get("fetched_at")?.as_u64());
 
-    if let (Some(catalog), Some(at), false) = (&cached, fetched_at, refresh) {
-        if now_unix.saturating_sub(at) < FRESH_SECS {
-            return loaded(catalog.clone(), CatalogOrigin::FreshCache, warnings);
-        }
+    if let (Some(catalog), Some(at), false) = (&cached, fetched_at, refresh)
+        && now_unix.saturating_sub(at) < FRESH_SECS
+    {
+        return loaded(catalog.clone(), CatalogOrigin::FreshCache, warnings);
     }
     // The network error is intentionally dropped: the plain fallback notice
     // below tells a newcomer what happened without a URL/HTTP dump.

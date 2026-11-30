@@ -173,10 +173,10 @@ fn linux_clock_ghz() -> f64 {
                 continue;
             }
             let path = entry.path().join("cpufreq/cpuinfo_max_freq");
-            if let Ok(text) = fs::read_to_string(path) {
-                if let Some(ghz) = parse_cpufreq_max_ghz(&text) {
-                    max_ghz = max_ghz.max(ghz);
-                }
+            if let Ok(text) = fs::read_to_string(path)
+                && let Some(ghz) = parse_cpufreq_max_ghz(&text)
+            {
+                max_ghz = max_ghz.max(ghz);
             }
         }
     }

@@ -357,14 +357,14 @@ pub fn guard(new: &Catalog, previous: Option<&Catalog>) -> Result<(), EstimateEr
             "generated catalog has no models".to_string(),
         ));
     }
-    if let Some(previous) = previous {
-        if new.models.len() * 10 < previous.models.len() * 7 {
-            return Err(EstimateError::InvalidCatalog(format!(
-                "generated catalog shrank from {} to {} models (> 30%)",
-                previous.models.len(),
-                new.models.len()
-            )));
-        }
+    if let Some(previous) = previous
+        && new.models.len() * 10 < previous.models.len() * 7
+    {
+        return Err(EstimateError::InvalidCatalog(format!(
+            "generated catalog shrank from {} to {} models (> 30%)",
+            previous.models.len(),
+            new.models.len()
+        )));
     }
     let text =
         serde_json::to_string(new).map_err(|err| EstimateError::InvalidCatalog(err.to_string()))?;

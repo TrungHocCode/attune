@@ -482,14 +482,18 @@ unsafe fn sum_read_avx2(chunk: &[u8]) -> u64 {
     let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
     for block in blocks {
         let p = block.as_ptr().cast::<__m256i>();
-        a0 = _mm256_add_epi64(a0, _mm256_loadu_si256(p));
-        a1 = _mm256_add_epi64(a1, _mm256_loadu_si256(p.add(1)));
-        a2 = _mm256_add_epi64(a2, _mm256_loadu_si256(p.add(2)));
-        a3 = _mm256_add_epi64(a3, _mm256_loadu_si256(p.add(3)));
+        // SAFETY: The four unaligned 32-byte loads cover exactly one 128-byte block.
+        unsafe {
+            a0 = _mm256_add_epi64(a0, _mm256_loadu_si256(p));
+            a1 = _mm256_add_epi64(a1, _mm256_loadu_si256(p.add(1)));
+            a2 = _mm256_add_epi64(a2, _mm256_loadu_si256(p.add(2)));
+            a3 = _mm256_add_epi64(a3, _mm256_loadu_si256(p.add(3)));
+        }
     }
     let sum = _mm256_add_epi64(_mm256_add_epi64(a0, a1), _mm256_add_epi64(a2, a3));
     let mut lanes = [0u64; 4];
-    _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), sum);
+    // SAFETY: Four u64 lanes provide all 32 bytes for an unaligned store.
+    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), sum) };
     let checksum = lanes
         .iter()
         .fold(sum_read_scalar(tail), |acc, &l| acc.wrapping_add(l));

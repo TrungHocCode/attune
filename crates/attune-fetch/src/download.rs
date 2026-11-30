@@ -68,10 +68,10 @@ fn download_with_stall(
         have = 0;
     }
     let need = (d.size - have) + d.size / 10;
-    if let Some(free) = free(dir) {
-        if free < need {
-            return Err(FetchError::DiskSpace { need, free });
-        }
+    if let Some(free) = free(dir)
+        && free < need
+    {
+        return Err(FetchError::DiskSpace { need, free });
     }
 
     let mut hasher = Sha256::new();
@@ -164,13 +164,12 @@ pub fn fetch_text(url: &str, policy: &HostPolicy, timeout: Duration) -> Result<S
         .get("content-length")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
+        && len > MAX_TEXT_BYTES
     {
-        if len > MAX_TEXT_BYTES {
-            return Err(FetchError::Http {
-                url: url.to_string(),
-                detail: format!("body too large: {len} bytes (limit {MAX_TEXT_BYTES})"),
-            });
-        }
+        return Err(FetchError::Http {
+            url: url.to_string(),
+            detail: format!("body too large: {len} bytes (limit {MAX_TEXT_BYTES})"),
+        });
     }
 
     let mut text = String::new();

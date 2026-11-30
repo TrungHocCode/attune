@@ -366,24 +366,29 @@ unsafe fn run_avx2(bufa: &[f32], bufb: &[f32], inner_iters: usize) -> u64 {
     for _ in 0..inner_iters {
         for q in 0..n8_quad {
             let base = q * 32; // 4 × 8
-            let va0 = _mm256_loadu_ps(a_ptr.add(base));
-            let vb0 = _mm256_loadu_ps(b_ptr.add(base));
-            a0 = _mm256_fmadd_ps(va0, vb0, a0);
-            let va1 = _mm256_loadu_ps(a_ptr.add(base + 8));
-            let vb1 = _mm256_loadu_ps(b_ptr.add(base + 8));
-            a1 = _mm256_fmadd_ps(va1, vb1, a1);
-            let va2 = _mm256_loadu_ps(a_ptr.add(base + 16));
-            let vb2 = _mm256_loadu_ps(b_ptr.add(base + 16));
-            a2 = _mm256_fmadd_ps(va2, vb2, a2);
-            let va3 = _mm256_loadu_ps(a_ptr.add(base + 24));
-            let vb3 = _mm256_loadu_ps(b_ptr.add(base + 24));
-            a3 = _mm256_fmadd_ps(va3, vb3, a3);
+                               // SAFETY: The caller supplies equal-length buffers. The loop only reads
+                               // complete groups of 32 floats from each buffer.
+            unsafe {
+                let va0 = _mm256_loadu_ps(a_ptr.add(base));
+                let vb0 = _mm256_loadu_ps(b_ptr.add(base));
+                a0 = _mm256_fmadd_ps(va0, vb0, a0);
+                let va1 = _mm256_loadu_ps(a_ptr.add(base + 8));
+                let vb1 = _mm256_loadu_ps(b_ptr.add(base + 8));
+                a1 = _mm256_fmadd_ps(va1, vb1, a1);
+                let va2 = _mm256_loadu_ps(a_ptr.add(base + 16));
+                let vb2 = _mm256_loadu_ps(b_ptr.add(base + 16));
+                a2 = _mm256_fmadd_ps(va2, vb2, a2);
+                let va3 = _mm256_loadu_ps(a_ptr.add(base + 24));
+                let vb3 = _mm256_loadu_ps(b_ptr.add(base + 24));
+                a3 = _mm256_fmadd_ps(va3, vb3, a3);
+            }
         }
     }
     // Horizontal reduce: store then sum — dwarfed by the kernel itself.
     let acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
     let mut buf = [0.0f32; 8];
-    _mm256_storeu_ps(buf.as_mut_ptr(), acc);
+    // SAFETY: The destination holds all eight f32 lanes.
+    unsafe { _mm256_storeu_ps(buf.as_mut_ptr(), acc) };
     let sum: f32 = buf.iter().sum();
     std::hint::black_box(sum);
     total
@@ -412,46 +417,50 @@ unsafe fn run_avx512(bufa: &[f32], bufb: &[f32], inner_iters: usize) -> u64 {
     for _ in 0..inner_iters {
         for q in 0..n16_oct {
             let base = q * 128; // 8 × 16
-            a0 = _mm512_fmadd_ps(
-                _mm512_loadu_ps(a_ptr.add(base)),
-                _mm512_loadu_ps(b_ptr.add(base)),
-                a0,
-            );
-            a1 = _mm512_fmadd_ps(
-                _mm512_loadu_ps(a_ptr.add(base + 16)),
-                _mm512_loadu_ps(b_ptr.add(base + 16)),
-                a1,
-            );
-            a2 = _mm512_fmadd_ps(
-                _mm512_loadu_ps(a_ptr.add(base + 32)),
-                _mm512_loadu_ps(b_ptr.add(base + 32)),
-                a2,
-            );
-            a3 = _mm512_fmadd_ps(
-                _mm512_loadu_ps(a_ptr.add(base + 48)),
-                _mm512_loadu_ps(b_ptr.add(base + 48)),
-                a3,
-            );
-            a4 = _mm512_fmadd_ps(
-                _mm512_loadu_ps(a_ptr.add(base + 64)),
-                _mm512_loadu_ps(b_ptr.add(base + 64)),
-                a4,
-            );
-            a5 = _mm512_fmadd_ps(
-                _mm512_loadu_ps(a_ptr.add(base + 80)),
-                _mm512_loadu_ps(b_ptr.add(base + 80)),
-                a5,
-            );
-            a6 = _mm512_fmadd_ps(
-                _mm512_loadu_ps(a_ptr.add(base + 96)),
-                _mm512_loadu_ps(b_ptr.add(base + 96)),
-                a6,
-            );
-            a7 = _mm512_fmadd_ps(
-                _mm512_loadu_ps(a_ptr.add(base + 112)),
-                _mm512_loadu_ps(b_ptr.add(base + 112)),
-                a7,
-            );
+                                // SAFETY: The caller supplies equal-length buffers. The loop only reads
+                                // complete groups of 128 floats from each buffer.
+            unsafe {
+                a0 = _mm512_fmadd_ps(
+                    _mm512_loadu_ps(a_ptr.add(base)),
+                    _mm512_loadu_ps(b_ptr.add(base)),
+                    a0,
+                );
+                a1 = _mm512_fmadd_ps(
+                    _mm512_loadu_ps(a_ptr.add(base + 16)),
+                    _mm512_loadu_ps(b_ptr.add(base + 16)),
+                    a1,
+                );
+                a2 = _mm512_fmadd_ps(
+                    _mm512_loadu_ps(a_ptr.add(base + 32)),
+                    _mm512_loadu_ps(b_ptr.add(base + 32)),
+                    a2,
+                );
+                a3 = _mm512_fmadd_ps(
+                    _mm512_loadu_ps(a_ptr.add(base + 48)),
+                    _mm512_loadu_ps(b_ptr.add(base + 48)),
+                    a3,
+                );
+                a4 = _mm512_fmadd_ps(
+                    _mm512_loadu_ps(a_ptr.add(base + 64)),
+                    _mm512_loadu_ps(b_ptr.add(base + 64)),
+                    a4,
+                );
+                a5 = _mm512_fmadd_ps(
+                    _mm512_loadu_ps(a_ptr.add(base + 80)),
+                    _mm512_loadu_ps(b_ptr.add(base + 80)),
+                    a5,
+                );
+                a6 = _mm512_fmadd_ps(
+                    _mm512_loadu_ps(a_ptr.add(base + 96)),
+                    _mm512_loadu_ps(b_ptr.add(base + 96)),
+                    a6,
+                );
+                a7 = _mm512_fmadd_ps(
+                    _mm512_loadu_ps(a_ptr.add(base + 112)),
+                    _mm512_loadu_ps(b_ptr.add(base + 112)),
+                    a7,
+                );
+            }
         }
     }
     let acc = _mm512_add_ps(
@@ -459,7 +468,8 @@ unsafe fn run_avx512(bufa: &[f32], bufb: &[f32], inner_iters: usize) -> u64 {
         _mm512_add_ps(_mm512_add_ps(a4, a5), _mm512_add_ps(a6, a7)),
     );
     let mut buf = [0.0f32; 16];
-    _mm512_storeu_ps(buf.as_mut_ptr(), acc);
+    // SAFETY: The destination holds all sixteen f32 lanes.
+    unsafe { _mm512_storeu_ps(buf.as_mut_ptr(), acc) };
     let sum: f32 = buf.iter().sum();
     std::hint::black_box(sum);
     total

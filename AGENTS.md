@@ -39,7 +39,7 @@ cargo audit   # when Cargo.lock changes; CI runs it on every PR
 
 ## 3. Coding Rules
 
-1. **Edition:** Rust stable, edition 2021. No nightly features.
+1. **Edition:** Rust stable, edition 2024. No nightly features.
 2. **Errors:** libraries return `Result<T, E>` with `thiserror`; `attune-cli` uses `anyhow` for context. No `.unwrap()` in non-test code.
 3. **Cross-platform first:** Linux (x86-64) + Windows (x86-64) must compile. Gate platform code with `#[cfg(target_os = ...)]`. Use `raw-cpuid`, `hwloc`, `sysinfo`. RAPL/`/sys/class/powercap` is Linux-only — fallback gracefully.
 4. **No new deps without reason:** prefer std. Adding a crate requires 1-line justification in PR/commit.

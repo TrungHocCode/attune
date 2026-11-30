@@ -151,7 +151,8 @@ pub fn run(
     });
 
     loop {
-        match receiver.recv_timeout(Duration::from_millis(200)) {
+        let chat_result = receiver.recv_timeout(Duration::from_millis(200));
+        match chat_result {
             Ok(result) => {
                 if let Some(measurement) = record_measurement(&running) {
                     println!("[attune] {}", measurement.summary());
@@ -200,10 +201,10 @@ pub fn needs_tune(
     let Some(profile) = existing else {
         return true;
     };
-    if let Some(requested) = requested_model {
-        if canonical_or_given(Path::new(&profile.model.path)) != canonical_or_given(requested) {
-            return true;
-        }
+    if let Some(requested) = requested_model
+        && canonical_or_given(Path::new(&profile.model.path)) != canonical_or_given(requested)
+    {
+        return true;
     }
     let current = if profile.device() == "gpu" {
         match current_gpu {

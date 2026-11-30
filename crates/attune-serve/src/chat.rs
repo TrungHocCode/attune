@@ -82,18 +82,16 @@ pub fn parse_sse_line(line: &str) -> SseEvent {
     if let Some(reasoning) = value
         .pointer("/choices/0/delta/reasoning_content")
         .and_then(serde_json::Value::as_str)
+        && !reasoning.is_empty()
     {
-        if !reasoning.is_empty() {
-            return SseEvent::Reasoning(reasoning.to_string());
-        }
+        return SseEvent::Reasoning(reasoning.to_string());
     }
     if let Some(delta) = value
         .pointer("/choices/0/delta/content")
         .and_then(serde_json::Value::as_str)
+        && !delta.is_empty()
     {
-        if !delta.is_empty() {
-            return SseEvent::Delta(delta.to_string());
-        }
+        return SseEvent::Delta(delta.to_string());
     }
     SseEvent::Ignore
 }
