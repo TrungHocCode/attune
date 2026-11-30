@@ -638,6 +638,21 @@ impl ServerGuard {
         })
     }
 
+    /// Return a diagnostic if the child is no longer running.
+    pub fn check_alive(&mut self) -> Result<(), BackendError> {
+        if let Some(status) = self.try_wait()? {
+            let deadline = Instant::now() + READER_JOIN_BUDGET;
+            let stderr = join_reader(self.stderr.take(), deadline);
+            let stdout = join_reader(self.stdout.take(), deadline);
+            let output = if stderr.is_empty() { &stdout } else { &stderr };
+            return Err(BackendError::Exited {
+                status,
+                detail: tail(&String::from_utf8_lossy(output), BODY_TAIL_CHARS),
+            });
+        }
+        Ok(())
+    }
+
     /// Kill, reap and join the output readers. Idempotent; also called by
     /// `Drop`, so callers that never call it explicitly still clean up.
     pub fn shutdown(&mut self) {
@@ -728,6 +743,15 @@ pub fn health_is_ok(status_code: u16, body: &str) -> bool {
 /// a 2xx whose body explicitly reports an error fails fast as
 /// [`BackendError::HealthFailed`].
 pub fn health_wait(url: &str, deadline: Duration) -> Result<Duration, BackendError> {
+    health_wait_checked(url, deadline, || Ok(()))
+}
+
+/// Poll for health while checking whether the caller still needs the server.
+pub fn health_wait_checked(
+    url: &str,
+    deadline: Duration,
+    mut check: impl FnMut() -> Result<(), BackendError>,
+) -> Result<Duration, BackendError> {
     let started = Instant::now();
     let deadline_at = started + deadline;
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -739,6 +763,7 @@ pub fn health_wait(url: &str, deadline: Duration) -> Result<Duration, BackendErr
 
     let mut last_detail: String;
     loop {
+        check()?;
         match agent.get(url).call() {
             Ok(mut response) => {
                 let status = response.status().as_u16();
@@ -746,6 +771,7 @@ pub fn health_wait(url: &str, deadline: Duration) -> Result<Duration, BackendErr
                 match body {
                     Ok(body) if (200..300).contains(&status) => {
                         if health_is_ok(status, &body) {
+                            check()?;
                             return Ok(started.elapsed());
                         }
                         // 2xx but an explicit unhealthy body: the endpoint is

@@ -26,7 +26,7 @@ jobs:
           components: clippy, rustfmt
       - run: cargo test --workspace
       - run: cargo clippy --workspace -- -D warnings
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
 
   # Known vulnerabilities in dependencies (RustSec advisory database).
   audit:

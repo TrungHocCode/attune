@@ -96,7 +96,8 @@ pub fn e2e_config_for_with_device(
         cache_type_k: Some(config.cache_type_k.clone()),
         cache_type_v: Some(config.cache_type_v.clone()),
         flash_attn: config.flash_attn,
-        n_gpu_layers: gpu.then_some(config.n_gpu_layers),
+        // Explicitly disable offload for CPU candidates on GPU-capable builds.
+        n_gpu_layers: Some(config.n_gpu_layers),
         device: if gpu {
             device.map(str::to_string)
         } else {
@@ -508,6 +509,7 @@ mod tests {
         assert_eq!(mapped.cache_type_k.as_deref(), Some("f16"));
         assert_eq!(mapped.cache_type_v.as_deref(), Some("f16"));
         assert!(mapped.flash_attn);
+        assert_eq!(mapped.n_gpu_layers, Some(0));
     }
 
     #[test]
@@ -529,14 +531,14 @@ mod tests {
             .join(" ")
             .contains("-ngl 37"));
 
-        // A CPU config ignores a device hint and never emits `-ngl`.
+        // A CPU config ignores a device hint and explicitly disables offload.
         let cpu = TuneConfig::new(Quant::Q4_K_M, 2_048, 4, 512, Quant::Fp16);
         let mapped = e2e_config_for_with_device(&cpu, Path::new("/m.gguf"), 8, 4, Some("Vulkan1"));
-        assert_eq!(mapped.n_gpu_layers, None);
+        assert_eq!(mapped.n_gpu_layers, Some(0));
         assert_eq!(mapped.device, None);
-        assert!(!attune_bench::e2e::build_e2e_args(&mapped)
+        assert!(attune_bench::e2e::build_e2e_args(&mapped)
             .join(" ")
-            .contains("-ngl"));
+            .contains("-ngl 0"));
     }
 
     #[test]

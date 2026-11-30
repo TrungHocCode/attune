@@ -131,7 +131,8 @@ pub struct Engine {
     /// estimate-only path did not inspect a binary.
     pub version: String,
     /// llama.cpp build variant (`cpu`, `vulkan`, `cuda12`). v3; serves the
-    /// profile with the build it was tuned against.
+    /// profile with the build it was tuned against. `auto` lets serving
+    /// select an installed GPU build for a profile estimated without one.
     #[serde(default = "cpu")]
     pub variant: String,
 }

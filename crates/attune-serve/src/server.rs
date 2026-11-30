@@ -207,7 +207,16 @@ impl Proxy {
     /// (via this value) and then the [`attune_backend::ServerGuard`] so
     /// `llama-server` is killed and reaped.
     pub fn run(self, shutdown: &ShutdownSignal) -> Result<(), ServeError> {
+        self.run_checked(shutdown, || Ok(()))
+    }
+
+    pub(crate) fn run_checked(
+        self,
+        shutdown: &ShutdownSignal,
+        mut check: impl FnMut() -> Result<(), ServeError>,
+    ) -> Result<(), ServeError> {
         while !shutdown.is_requested() {
+            check()?;
             let request = self.server.recv_timeout(ACCEPT_POLL);
             match request {
                 Ok(Some(request)) => {

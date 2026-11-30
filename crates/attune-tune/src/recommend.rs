@@ -65,6 +65,8 @@ impl Tier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Verdict {
+    /// Available memory or performance inputs are unknown.
+    Unknown,
     /// Fits with at least [`HEADROOM`] spare.
     Fits,
     /// Fits, but with less than [`HEADROOM`] spare.
@@ -83,7 +85,7 @@ impl Verdict {
             Verdict::Fits => 3,
             Verdict::Tight => 2,
             Verdict::NeedsMore { .. } => 1,
-            Verdict::DoesNotFitVram => 0,
+            Verdict::DoesNotFitVram | Verdict::Unknown => 0,
         }
     }
 }
@@ -202,6 +204,45 @@ fn effective_active_params(model: &CatalogModel) -> Option<u64> {
         .or_else(|| moe_active_params_for_arch(&model.arch.to_arch(), model.params))
 }
 
+/// Browse the non-gated catalog when hardware estimates are unavailable.
+pub fn catalog_rows(models: &[CatalogModel]) -> Vec<RecommendRow> {
+    models
+        .iter()
+        .filter(|model| !model.gated)
+        .flat_map(|model| {
+            let active_params = effective_active_params(model);
+            model
+                .files
+                .iter()
+                .map(move |file| catalog_row(model, file, active_params))
+        })
+        .collect()
+}
+
+fn catalog_row(
+    model: &CatalogModel,
+    file: &CatalogFile,
+    active_params: Option<u64>,
+) -> RecommendRow {
+    RecommendRow {
+        model_id: model.id.clone(),
+        display: model.display.clone(),
+        quant: file.quant,
+        download_bytes: file.size,
+        ram_bytes: 0,
+        decode_tps: 0.0,
+        ttft_ms: 0.0,
+        verdict: Verdict::Unknown,
+        tier: Tier::of(model.params),
+        pick: false,
+        star: false,
+        device: String::new(),
+        gpu_layers: None,
+        n_layers: Some(offload_layers(model.arch.n_layer)),
+        active_params,
+    }
+}
+
 /// The CPU roofline row: unchanged from before M7 (a `gpu` target is ignored).
 fn cpu_row(
     model: &CatalogModel,
@@ -231,21 +272,12 @@ fn cpu_row(
         .ok()?;
     let ram_bytes = file.size + (kv * f64::from(n_ctx)) as u64;
     Some(RecommendRow {
-        model_id: model.id.clone(),
-        display: model.display.clone(),
-        quant: file.quant,
-        download_bytes: file.size,
         ram_bytes,
         decode_tps,
         ttft_ms,
         verdict: verdict(ram_bytes as f64, opts.budget_bytes),
-        tier: Tier::of(model.params),
-        pick: false,
-        star: false,
         device: "cpu".to_string(),
-        gpu_layers: None,
-        n_layers: Some(offload_layers(model.arch.n_layer)),
-        active_params,
+        ..catalog_row(model, file, active_params)
     })
 }
 

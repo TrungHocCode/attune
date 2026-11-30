@@ -47,3 +47,7 @@ pub use verify::{
 /// Schema stamped on every [`TuneReport`] so consumers can tell this M4
 /// document from anything older.
 pub const SCHEMA: &str = "attune-tune/1";
+
+/// Estimated GPU prefill throughput in decimal TFLOP/s when no measurement is
+/// available. Based on an RTX 4050 Laptop Vulkan run.
+pub const GPU_PREFILL_TFLOPS: f64 = 15.0;

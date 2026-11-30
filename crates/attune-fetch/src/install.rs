@@ -112,6 +112,13 @@ pub fn find_installed_variant(home: &Path, name: &str, variant: &str) -> Option<
         .find_map(|tag| installed_variant_binary(home, tag, variant, name))
 }
 
+/// Find an installed GPU binary, preferring Vulkan to CUDA when both exist.
+pub fn find_installed_gpu(home: &Path, name: &str) -> Option<(&'static str, PathBuf)> {
+    ["vulkan", "cuda12"]
+        .into_iter()
+        .find_map(|variant| find_installed_variant(home, name, variant).map(|path| (variant, path)))
+}
+
 /// Unpack `archives` (`.zip`/`.tar.gz`) into `dest` atomically: into
 /// `<dest>.tmp` first, renamed only when every archive unpacked. Several
 /// archives unpack into the same directory (a CUDA build plus its cudart
@@ -452,6 +459,19 @@ mod tests {
             Some(variant_dir(&dir, "b1", "vulkan").join("llama-server"))
         );
         assert_eq!(variant_dir(&dir, "b1", "cpu"), install_dir(&dir, "b1"));
+        assert_eq!(
+            find_installed_gpu(&dir, "llama-server"),
+            Some((
+                "vulkan",
+                variant_dir(&dir, "b1", "vulkan").join("llama-server")
+            ))
+        );
+        let cuda_cli = variant_dir(&dir, "b2", "cuda12").join("llama-cli");
+        std::fs::write(&cuda_cli, b"x").expect("write CUDA CLI fixture");
+        assert_eq!(
+            find_installed_gpu(&dir, "llama-cli"),
+            Some(("cuda12", cuda_cli))
+        );
     }
 
     #[test]

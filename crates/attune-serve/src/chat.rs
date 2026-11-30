@@ -6,15 +6,17 @@
 //! caller immediately.
 
 use std::io::{BufRead, BufReader};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
 use crate::ServeError;
 
 /// One turn in the conversation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     /// `system`, `user` or `assistant`.
     pub role: String,
@@ -114,6 +116,22 @@ pub struct ChatClient {
     url: String,
     api_key: Option<String>,
     history: Vec<Message>,
+    agent: Agent,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// Closes the client's current connection, including a blocked streaming read.
+pub struct ChatCancellation {
+    agent: Agent,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ChatCancellation {
+    /// Permanently shut down this client. Use a new client for the next turn.
+    pub fn cancel(self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.agent.shutdown();
+    }
 }
 
 impl ChatClient {
@@ -131,7 +149,54 @@ impl ChatClient {
             url: url.into(),
             api_key,
             history,
+            agent: chat_agent(),
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Restore the full conversation, including its system message if present.
+    pub fn with_history(mut self, history: Vec<Message>) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// Obtain a handle that can stop a request from another thread.
+    pub fn cancellation(&self) -> ChatCancellation {
+        ChatCancellation {
+            agent: self.agent.clone(),
+            cancelled: self.cancelled.clone(),
+        }
+    }
+
+    /// Read the active model identifier advertised by the server.
+    pub fn model_id(&self) -> Result<Option<String>, ServeError> {
+        let endpoint = format!("{}/v1/models", self.url.trim_end_matches('/'));
+        let mut request = self.agent.get(&endpoint);
+        if let Some(key) = &self.api_key {
+            request = request.header("Authorization", format!("Bearer {key}"));
+        }
+        let mut response = request
+            .config()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .call()
+            .map_err(|error| map_send_error(error, &self.url))?;
+        if !response.status().is_success() {
+            return Err(ServeError::Chat(format!(
+                "server returned HTTP {} while listing models",
+                response.status().as_u16(),
+            )));
+        }
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| map_send_error(error, &self.url))?;
+        let model_list: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|error| ServeError::Chat(format!("reading model list: {error}")))?;
+        Ok(model_list
+            .pointer("/data/0/id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned))
     }
 
     /// The server base URL this client talks to.
@@ -182,8 +247,8 @@ impl ChatClient {
         .to_string();
 
         let endpoint = format!("{}/v1/chat/completions", self.url.trim_end_matches('/'));
-        let agent = chat_agent();
-        let mut request = agent
+        let mut request = self
+            .agent
             .post(endpoint.as_str())
             .header("Content-Type", "application/json");
         if let Some(key) = &self.api_key {
@@ -221,6 +286,9 @@ impl ChatClient {
         let mut timings: Option<(u64, f64)> = None;
 
         loop {
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(ServeError::Chat("request cancelled".into()));
+            }
             line.clear();
             let read = reader
                 .read_line(&mut line)
@@ -244,6 +312,10 @@ impl ChatClient {
                 } => timings = Some((predicted_n, predicted_per_second)),
                 SseEvent::Ignore => {}
             }
+        }
+
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(ServeError::Chat("request cancelled".into()));
         }
 
         let stats = match timings {
@@ -282,6 +354,7 @@ fn chat_agent() -> Agent {
         // Non-2xx must reach our status check so the body can be reported.
         .http_status_as_error(false)
         .proxy(None)
+        .timeout_connect(Some(Duration::from_secs(5)))
         .build()
         .into()
 }

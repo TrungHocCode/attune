@@ -108,6 +108,8 @@ pub struct GgufFacts {
     /// `general.parameter_count`; 0 when absent (the file is *not* stat'ed
     /// here, so a file without this key cannot supply a parameter count).
     pub param_estimate: u64,
+    /// llama.cpp file type from `general.file_type`, when the writer stored it.
+    pub file_type: Option<u32>,
     /// Hybrid layer mix derived from the header; `None` means dense/unknown.
     pub kv_layers: Option<KvLayerMix>,
     /// `<arch>.expert_count` (routed experts per layer); 0 when the header
@@ -641,6 +643,8 @@ fn parse_metadata(data: &[u8], derive_params: bool) -> Result<ParsedHeader, Esti
             n_kv_heads,
             context_length,
             param_estimate,
+            file_type: lookup_global("general.file_type")
+                .and_then(|value| u32::try_from(value).ok()),
             kv_layers,
             expert_count,
             expert_used_count,
@@ -707,7 +711,7 @@ fn narrow(field: &str, value: Option<u64>) -> Result<Option<u32>, EstimateError>
 
 /// Keys whose integer value the parser keeps.
 fn is_integer_fact(key: &str) -> bool {
-    key == "general.parameter_count"
+    matches!(key, "general.parameter_count" | "general.file_type")
         || key.ends_with(".block_count")
         || key.ends_with(".embedding_length")
         || key.ends_with(".context_length")
@@ -1202,7 +1206,7 @@ mod tests {
 
     #[test]
     fn probe_reads_architecture_shape_and_param_count() {
-        let mut file = FakeGguf::new(3, 9);
+        let mut file = FakeGguf::new(3, 10);
         file.string("general.architecture", "llama");
         // A string array before the architecture keys mirrors real writers.
         file.string_array("general.languages", &["en"]);
@@ -1213,6 +1217,7 @@ mod tests {
         file.f32("llama.rope.freq_base", 10_000.0);
         file.boolean("tokenizer.ggml.add_bos_token", true);
         file.u64("general.parameter_count", 135_000_000);
+        file.u32("general.file_type", 15);
 
         let path = write_temp("valid", "smollm2-135m-q4km.gguf", file.bytes());
         let facts = probe_gguf(&path).expect("valid GGUF header");
@@ -1222,6 +1227,7 @@ mod tests {
         assert_eq!(facts.embedding_length, 576);
         assert_eq!(facts.n_kv_heads, 3);
         assert_eq!(facts.param_estimate, 135_000_000);
+        assert_eq!(facts.file_type, Some(15));
 
         let probe = probe_gguf_file(&path).expect("probe with catalog check");
         assert_eq!(probe.facts, facts);

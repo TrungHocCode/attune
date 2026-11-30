@@ -35,10 +35,13 @@ pub mod backend;
 pub use backend::{Backend, LlamaServerBackend, Paths};
 pub use builds::{choose_variants, GpuRequest, VariantPlan};
 pub use error::BackendError;
-pub use gpu::{list_devices, parse_list_devices, pick_device, DeviceEntry, LIST_DEVICES_TIMEOUT};
+pub use gpu::{
+    list_devices, list_devices_checked, parse_list_devices, pick_device, DeviceEntry,
+    LIST_DEVICES_TIMEOUT,
+};
 pub use llama_subprocess::{
-    health_is_ok, health_wait, looks_like_gpu_build, resolve_llama_server, server_args,
-    server_args_with_device, server_args_with_warnings, LlamaServerSource, ServerArgs, ServerGuard,
-    ENV_LLAMA_SERVER, GPU_BACKEND_LIBS, PATH_CANDIDATES,
+    health_is_ok, health_wait, health_wait_checked, looks_like_gpu_build, resolve_llama_server,
+    server_args, server_args_with_device, server_args_with_warnings, LlamaServerSource, ServerArgs,
+    ServerGuard, ENV_LLAMA_SERVER, GPU_BACKEND_LIBS, PATH_CANDIDATES,
 };
 pub use models::ensure_model;

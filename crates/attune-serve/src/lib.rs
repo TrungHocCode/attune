@@ -28,6 +28,7 @@
 
 pub mod chat;
 pub mod launcher;
+mod local;
 pub mod measure;
 pub mod metrics;
 pub mod profiles;
@@ -35,12 +36,15 @@ pub mod proxy;
 pub mod server;
 pub mod shutdown;
 
-pub use chat::{parse_sse_line, ChatClient, ChatDelta, ChatStats, Message, SseEvent};
+pub use chat::{
+    parse_sse_line, ChatCancellation, ChatClient, ChatDelta, ChatStats, Message, SseEvent,
+};
 pub use launcher::{
     fingerprint_of, fingerprint_of_gpu, launch, plan_serve, prepare_profile, resolve_model_file,
     DownloadConsent, Measurement, PreparedProfile, ReadyReport, ServeDevice, ServeOptions,
     ServePlan, Serving, CPU_OVERRIDE_NOTE, CPU_PROFILE_ON_GPU, NO_GPU_BUILD,
 };
+pub use local::{launch_local, LocalServing};
 pub use measure::{
     measure_server_e2e, ServerE2eResult, ServerMeasureConfig, SERVER_LOAD_TIMEOUT,
     SERVER_REQUEST_TIMEOUT,

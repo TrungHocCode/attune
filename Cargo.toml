@@ -9,6 +9,19 @@ members = [
     "crates/attune-backend",
     "crates/attune-serve",
     "crates/attune-cli",
+    "crates/attune-gui",
+]
+# Keep the CLI as the default for `cargo run` at the workspace root.
+default-members = [
+    "crates/attune-hal",
+    "crates/attune-fetch",
+    "crates/attune-bench",
+    "crates/attune-estimate",
+    "crates/attune-tune",
+    "crates/attune-profile",
+    "crates/attune-backend",
+    "crates/attune-serve",
+    "crates/attune-cli",
 ]
 resolver = "2"
 

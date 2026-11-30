@@ -14,7 +14,7 @@ pub use download::{download, download_with, fetch_range, fetch_text, free_disk_b
 pub use error::FetchError;
 pub use home::{home_dir, ENV_HOME};
 pub use install::{
-    find_installed, find_installed_variant, install_archive, install_archives, install_dir,
-    installed_binary, installed_variant_binary, variant_dir,
+    find_installed, find_installed_gpu, find_installed_variant, install_archive, install_archives,
+    install_dir, installed_binary, installed_variant_binary, variant_dir,
 };
 pub use policy::HostPolicy;

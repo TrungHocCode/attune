@@ -153,8 +153,16 @@ pub fn pick_device(devices: &[DeviceEntry], preferred_name: Option<&str>) -> Opt
 /// [`BackendError::GpuProbe`] carrying the stderr tail, so a wrong binary or a
 /// missing GPU runtime surfaces clearly instead of as an empty list.
 pub fn list_devices(llama_bin: &Path) -> Result<Vec<DeviceEntry>, BackendError> {
+    list_devices_checked(llama_bin, || Ok(()))
+}
+
+/// Probe GPU devices while allowing the caller to cancel the lookup.
+pub fn list_devices_checked(
+    llama_bin: &Path,
+    check: impl FnMut() -> Result<(), BackendError>,
+) -> Result<Vec<DeviceEntry>, BackendError> {
     let mut child = ProbeChild::spawn(llama_bin)?;
-    let status = child.wait(LIST_DEVICES_TIMEOUT)?;
+    let status = child.wait(LIST_DEVICES_TIMEOUT, check)?;
     let Some(status) = status else {
         return Err(BackendError::GpuProbe {
             binary: llama_bin.display().to_string(),
@@ -227,9 +235,14 @@ impl ProbeChild {
     }
 
     /// Poll until the child exits or `timeout` elapses.
-    fn wait(&mut self, timeout: Duration) -> Result<Option<ExitStatus>, BackendError> {
+    fn wait(
+        &mut self,
+        timeout: Duration,
+        mut check: impl FnMut() -> Result<(), BackendError>,
+    ) -> Result<Option<ExitStatus>, BackendError> {
         let deadline = Instant::now() + timeout;
         loop {
+            check()?;
             match self.child.try_wait() {
                 Ok(Some(status)) => return Ok(Some(status)),
                 Ok(None) if Instant::now() >= deadline => return Ok(None),
