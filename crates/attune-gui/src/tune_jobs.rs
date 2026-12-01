@@ -17,9 +17,9 @@ use attune_hal::{cpu::theoretical_fp32_gflops, HardwareInfo};
 use attune_profile::{migrate_value, ModelSource, Profile};
 use attune_tune::export::hardware_fingerprint_with_gpu;
 use attune_tune::{
-    expand_full_grid_with_quants, from_best, prune, rank_by_estimate, run_verify_topk,
-    select_configs, Device, GpuTarget, Objective, ProfileInputs, RankedConfig, ThreadShape,
-    TuneModel, GPU_PREFILL_TFLOPS,
+    expand_full_grid_with_quants, from_best, grow_context, prune, rank_by_estimate,
+    run_verify_topk, select_configs, Device, GpuTarget, Objective, ProfileInputs, RankedConfig,
+    ThreadShape, TuneModel, CHAT_CTX_CAP, GPU_PREFILL_TFLOPS,
 };
 
 const MAX_CONFIGS: usize = 64;
@@ -414,8 +414,24 @@ impl Ranking {
             self.hardware.memory.total_bytes,
             gpu.map(|(gpu, bytes)| (gpu.name.as_str(), *bytes)),
         );
-        let mut profile = from_best(
+        // Tune ranks with a small window; grow it to what the fixed choices
+        // can hold before the profile is written (chat-context design, Part 1).
+        let mut config = entry.config.clone();
+        config.n_ctx = grow_context(
             &entry.config,
+            &self.model.model,
+            gpu.map(|(gpu, _)| gpu),
+            self.hardware.memory.available_bytes as f64,
+            self.model.context_limit.unwrap_or(CHAT_CTX_CAP),
+        );
+        let ram_peak_gb = host_resident_bytes(
+            self.model.model.weight_bytes_for(config.quant),
+            self.model.model.n_layers.unwrap_or_default(),
+            config.n_gpu_layers,
+            self.model.model.kv_per_token(config.cache_kv) * f64::from(config.n_ctx),
+        ) / 1e9;
+        let mut profile = from_best(
+            &config,
             entry.decode_tps,
             entry.ttft_ms,
             &ProfileInputs {
@@ -427,13 +443,9 @@ impl Ranking {
                     .filter(|_| entry.verified)
                     .unwrap_or("unknown (estimate-only)"),
                 model_path: &self.model.profile_path,
-                quant: entry.config.quant,
-                size_bytes: self
-                    .model
-                    .model
-                    .weight_bytes_for(entry.config.quant)
-                    .round() as u64,
-                ram_peak_gb: self.ram_bytes(entry) / 1e9,
+                quant: config.quant,
+                size_bytes: self.model.model.weight_bytes_for(config.quant).round() as u64,
+                ram_peak_gb,
                 confidence: 0.5,
                 source: self.model.download.clone(),
             },
