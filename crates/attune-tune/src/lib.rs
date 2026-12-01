@@ -22,6 +22,7 @@
 //! bench-fitted eta pair uniformly to every ranked config.
 
 pub mod config;
+pub mod context;
 pub mod error;
 pub mod export;
 pub mod objective;
@@ -31,10 +32,11 @@ pub mod sweep;
 pub mod verify;
 
 pub use config::{expand_full_grid, expand_full_grid_with_quants, TuneConfig, FULL_GRID_CAP};
+pub use context::{grow_context, CHAT_CTX_CAP};
 pub use error::TuneError;
 pub use export::{from_best, hardware_fingerprint, ProfileInputs};
 pub use objective::{ram_penalty, stars, tpot_ms_from_tps, Objective};
-pub use report::TuneReport;
+pub use report::{ContextPlan, TuneReport};
 pub use sweep::{
     calibrate_ranked, expand_grid, gpu_configs, prune, rank_by_estimate, select_configs, Device,
     GpuTarget, PruneReason, RankedConfig, ThreadShape, TuneModel, E_CORE_WEIGHT,

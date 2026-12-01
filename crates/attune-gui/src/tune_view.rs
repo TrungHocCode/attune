@@ -1739,7 +1739,19 @@ mod tests {
         let document = ranking
             .profile(1, "Test profile")
             .expect("selected configuration");
-        assert_eq!(document.load_config.n_ctx, ranking.configs[1].config.n_ctx);
+        // The speed knobs come from the selected config, but the window is
+        // grown from memory after ranking (chat-context design, Part 1).
+        assert!(document.load_config.n_ctx >= ranking.configs[1].config.n_ctx);
+        assert!(document.load_config.n_ctx <= attune_tune::CHAT_CTX_CAP);
+        assert_eq!(
+            document
+                .fallbacks
+                .if_ram_insufficient
+                .as_ref()
+                .expect("fallback recorded")
+                .n_ctx,
+            (document.load_config.n_ctx / 2).max(256)
+        );
         assert_eq!(
             document.compute_config.n_threads,
             ranking.configs[1].config.n_threads

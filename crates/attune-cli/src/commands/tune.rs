@@ -33,10 +33,10 @@ use attune_profile::Profile;
 use attune_tune::export::hardware_fingerprint_with_gpu;
 use attune_tune::ProfileInputs;
 use attune_tune::{
-    calibrate_ranked, expand_full_grid_with_quants, from_best, prune, rank_by_estimate,
-    run_verify_topk, run_verify_topk_with_gpu, select_configs, stars, Device, GpuTarget, Objective,
-    PruneReason, RankedConfig, ThreadShape, TuneConfig, TuneError, TuneModel, TuneReport,
-    VerifyGpu,
+    calibrate_ranked, expand_full_grid_with_quants, from_best, grow_context, prune,
+    rank_by_estimate, run_verify_topk, run_verify_topk_with_gpu, select_configs, stars,
+    ContextPlan, Device, GpuTarget, Objective, PruneReason, RankedConfig, ThreadShape, TuneConfig,
+    TuneError, TuneModel, TuneReport, VerifyGpu,
 };
 
 use super::model::{as_gguf_path, resolve_model, ArchOverrides, ModelResolution};
@@ -697,6 +697,18 @@ fn render_table(
             gpu.vram_gbps,
         );
     }
+    if let Some(context) = &report.context {
+        let qualifier = if context.grown {
+            "fits"
+        } else {
+            "memory-bound"
+        };
+        let _ = writeln!(
+            out,
+            "Context: {} tokens ({qualifier}; {} used for ranking)",
+            context.n_ctx, context.ranking_n_ctx,
+        );
+    }
     // One eta pair was fitted once and applied to every config, so the first
     // calibrated entry describes the whole sweep.
     if let Some(calibration) = report
@@ -1104,6 +1116,7 @@ fn build_profile(
     name: &str,
     engine_version: Option<&str>,
     gpu: Option<ProfileGpu<'_>>,
+    context: Option<ContextPlan>,
 ) -> Result<Profile> {
     let best = report
         .configs
@@ -1129,7 +1142,13 @@ fn build_profile(
         confidence: ESTIMATE_ONLY_CONFIDENCE,
         source: resolution.source.clone(),
     };
-    let mut profile = from_best(&best.config, best.decode_tps, best.ttft_ms, &inputs);
+    // Grow the window after ranking so the saved profile loads the larger
+    // context; every other choice stays exactly as ranked.
+    let mut config = best.config.clone();
+    if let Some(context) = context {
+        config.n_ctx = context.n_ctx;
+    }
+    let mut profile = from_best(&config, best.decode_tps, best.ttft_ms, &inputs);
     if let Some(gpu) = gpu {
         profile.engine.variant = gpu.engine_variant.to_string();
         profile.load_config.gpu_name = Some(gpu.name.to_string());
@@ -1591,7 +1610,20 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
         warnings.extend(outcome.warnings);
         observed_engine_version = outcome.engine_version;
     }
-    let report = TuneReport::new(
+    // The speed grid only tried 2048/4096; after ranking, grow the winner's
+    // window to what the fixed choices can hold. This is capacity, not speed,
+    // so it never changes any other knob (including `n_gpu_layers`).
+    let context = ranked.first().map(|best| {
+        let n_ctx = grow_context(
+            &best.config,
+            &model,
+            gpu_target,
+            effective_avail.unwrap_or(0.0),
+            resolution.ctx_default.unwrap_or(attune_tune::CHAT_CTX_CAP),
+        );
+        ContextPlan::new(best.config.n_ctx, n_ctx)
+    });
+    let mut report = TuneReport::new(
         resolution.label.clone(),
         resolution.params,
         objective,
@@ -1600,6 +1632,9 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
         ranked,
     )
     .with_warnings(warnings);
+    if let Some(context) = context {
+        report = report.with_context(context);
+    }
 
     let best_is_gpu = report
         .configs
@@ -1624,6 +1659,7 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
                 profile_name,
                 observed_engine_version.as_deref(),
                 profile_gpu,
+                context,
             )?;
             let document = profile.to_json_string()?;
             std::fs::write(path, document)
@@ -1853,9 +1889,10 @@ mod tests {
     fn profile_uses_observed_engine_version_else_estimate_only() {
         let report = report_for("m");
         let res = resolution("m", None);
-        let observed = build_profile(&report, &res, "n", Some("0.7.0-dev"), None).expect("profile");
+        let observed =
+            build_profile(&report, &res, "n", Some("0.7.0-dev"), None, None).expect("profile");
         assert_eq!(observed.engine.version, "0.7.0-dev");
-        let estimate = build_profile(&report, &res, "n", None, None).expect("profile");
+        let estimate = build_profile(&report, &res, "n", None, None, None).expect("profile");
         assert_eq!(estimate.engine.version, ENGINE_VERSION_ESTIMATE_ONLY);
     }
 
@@ -1863,7 +1900,7 @@ mod tests {
     fn profile_size_bytes_is_the_gguf_file_size() {
         let report = report_for("m");
         let res = resolution("m", Some(105_454_432));
-        let profile = build_profile(&report, &res, "n", None, None).expect("profile");
+        let profile = build_profile(&report, &res, "n", None, None, None).expect("profile");
         assert_eq!(profile.model.size_bytes, 105_454_432);
         assert_eq!(profile.model.path, "m");
     }
@@ -1877,7 +1914,7 @@ mod tests {
             vram_total_bytes: 6_442_450_944,
             engine_variant: "vulkan",
         };
-        let profile = build_profile(&report, &res, "n", None, Some(gpu)).expect("profile");
+        let profile = build_profile(&report, &res, "n", None, Some(gpu), None).expect("profile");
         assert_eq!(profile.engine.variant, "vulkan");
         assert_eq!(
             profile.load_config.gpu_name.as_deref(),
@@ -1897,11 +1934,39 @@ mod tests {
     fn cpu_best_profile_keeps_cpu_defaults() {
         let report = report_for("m");
         let res = resolution("m", None);
-        let profile = build_profile(&report, &res, "n", None, None).expect("profile");
+        let profile = build_profile(&report, &res, "n", None, None, None).expect("profile");
         assert_eq!(profile.engine.variant, "cpu");
         assert!(profile.load_config.gpu_name.is_none());
         assert_eq!(profile.device(), "cpu");
         assert_eq!(profile.hardware_fingerprint.split('|').count(), 4);
+    }
+
+    #[test]
+    fn saved_profile_uses_the_grown_window_and_halves_the_fallback() {
+        let report = report_for("m");
+        let res = resolution("m", None);
+        let context = ContextPlan::new(2_048, 16_384);
+        let profile =
+            build_profile(&report, &res, "n", None, None, Some(context)).expect("profile");
+
+        assert_eq!(profile.load_config.n_ctx, 16_384);
+        let fallback = profile
+            .fallbacks
+            .if_ram_insufficient
+            .as_ref()
+            .expect("fallback recorded");
+        assert_eq!(fallback.n_ctx, 8_192);
+    }
+
+    #[test]
+    fn table_reports_the_chosen_window_and_the_ranking_window() {
+        let report = report_for("m").with_context(ContextPlan::new(2_048, 16_384));
+        let res = resolution("m", None);
+        let text = render_human(&report, &res, false, None, None, None, &[], 0, false);
+        assert!(
+            text.contains("Context: 16384 tokens (fits; 2048 used for ranking)"),
+            "{text}"
+        );
     }
 
     #[test]
