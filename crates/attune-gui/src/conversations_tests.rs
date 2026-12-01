@@ -86,6 +86,22 @@ fn delete_in_the_menu_opens_the_confirmation_dialog() {
 }
 
 #[test]
+fn delete_dialog_is_painted_in_the_chat_overlay_tree() {
+    let mut harness = chat_harness();
+    open_delete_dialog(&mut harness);
+
+    let app = harness.app();
+    assert!(
+        app.chat_overlay.bounds_of(DELETE_DIALOG).is_some(),
+        "dialog should live in the overlay tree"
+    );
+    assert!(
+        app.tree.bounds_of(DELETE_DIALOG).is_none(),
+        "dialog must not be painted under the transcript"
+    );
+}
+
+#[test]
 fn cancel_or_escape_leaves_the_chat_intact() {
     let mut harness = chat_harness();
     open_delete_dialog(&mut harness);
