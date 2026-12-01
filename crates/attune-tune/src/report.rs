@@ -39,10 +39,42 @@ pub struct TuneReport {
     /// Ranked configs, best score first.
     #[serde(default)]
     pub configs: Vec<RankedConfig>,
+    /// Context-capacity plan chosen after ranking (chat-context design, Part 1).
+    /// `None` for reports built without a memory plan (tests, recommend).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextPlan>,
     /// Non-fatal notices from model/hardware resolution. Empty in the common
     /// case and omitted from JSON then.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// The window a tuned profile will actually load, chosen from memory after the
+/// speed knobs were ranked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextPlan {
+    /// Context window the winning config was ranked with (the speed grid's
+    /// small value, e.g. 2048).
+    #[serde(default)]
+    pub ranking_n_ctx: u32,
+    /// Context window chosen for the saved profile; never smaller than
+    /// [`Self::ranking_n_ctx`] and never above the model maximum / chat cap.
+    #[serde(default)]
+    pub n_ctx: u32,
+    /// True when a window larger than [`Self::ranking_n_ctx`] fits in memory.
+    #[serde(default)]
+    pub grown: bool,
+}
+
+impl ContextPlan {
+    /// Plan around the winner and the grown window.
+    pub fn new(ranking_n_ctx: u32, n_ctx: u32) -> Self {
+        Self {
+            ranking_n_ctx,
+            n_ctx,
+            grown: n_ctx > ranking_n_ctx,
+        }
+    }
 }
 
 impl TuneReport {
@@ -64,8 +96,15 @@ impl TuneReport {
             gflops: hw.flops_gflops,
             avail_bytes,
             configs,
+            context: None,
             warnings: Vec::new(),
         }
+    }
+
+    /// Attach the post-ranking context plan.
+    pub fn with_context(mut self, context: ContextPlan) -> Self {
+        self.context = Some(context);
+        self
     }
 
     /// Attach non-fatal notices (model resolution, clock fallback).
@@ -217,6 +256,26 @@ mod tests {
             !json.contains("\"warnings\""),
             "empty warnings must be omitted: {json}"
         );
+    }
+
+    #[test]
+    fn context_plan_roundtrips_and_is_omitted_when_absent() {
+        let plain = serde_json::to_string(&sample()).expect("serialize plain");
+        assert!(!plain.contains("\"context\""), "{plain}");
+
+        let report = sample().with_context(ContextPlan::new(2_048, 16_384));
+        let json = serde_json::to_string(&report).expect("serialize with context");
+        for key in ["\"context\"", "\"n_ctx\":16384", "\"ranking_n_ctx\":2048"] {
+            assert!(json.contains(key), "missing {key}: {json}");
+        }
+        assert!(json.contains("\"grown\":true"), "{json}");
+
+        let back: TuneReport = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.context, Some(ContextPlan::new(2_048, 16_384)));
+
+        // Older JSON (no `context`) still parses with the field absent.
+        let old: TuneReport = serde_json::from_str(plain.as_str()).expect("deserialize old");
+        assert!(old.context.is_none());
     }
 
     #[test]
