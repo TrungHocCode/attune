@@ -8,64 +8,154 @@ use uicraft::prelude::*;
 
 use super::{AttuneGuiApp, Tab, ID_NAV_HARDWARE};
 use crate::conversation_sessions::{Conversation, Sessions};
-use crate::conversations_view::{delete_id, recent_id, EDITOR, MODEL, NEW_CHAT, SEND};
+use crate::conversations_view::{
+    delete_id, recent_id, DELETE_DIALOG, DELETE_DIALOG_TITLE, DIALOG_CANCEL, DIALOG_DELETE, EDITOR,
+    MENU_DELETE, MODEL, NEW_CHAT, SEND,
+};
 
-#[test]
-fn delete_chat_requires_a_second_press_and_escape_resets_it() {
-    fn conversation(text: &str) -> Conversation {
-        Conversation {
-            messages: vec![attune_serve::Message {
-                role: "user".into(),
-                content: text.into(),
-            }],
-            ..Conversation::default()
-        }
+fn conversation(text: &str) -> Conversation {
+    Conversation {
+        messages: vec![attune_serve::Message {
+            role: "user".into(),
+            content: text.into(),
+        }],
+        ..Conversation::default()
     }
+}
 
+fn chat_harness() -> TestHarness<AttuneGuiApp> {
     let mut app = AttuneGuiApp::new();
     let mut sessions = Sessions::local();
     sessions.entries = vec![conversation("First chat"), conversation("Second chat")];
     sessions.active = 0;
     app.conversations.sessions = sessions;
-    let mut harness = TestHarness::new(
+    TestHarness::new(
         app,
         Size {
             width: 760.0,
             height: 480.0,
         },
-    );
+    )
+}
+
+fn open_delete_dialog(harness: &mut TestHarness<AttuneGuiApp>) {
+    harness.click_node(delete_id(0));
+    harness.click_node(MENU_DELETE);
+}
+
+#[test]
+fn more_options_opens_the_chat_menu_and_escape_closes_it() {
+    let mut harness = chat_harness();
     let tree = harness.semantics().expect("chat sidebar");
     assert_eq!(
-        tree.find(delete_id(0)).expect("delete button").label,
-        "Delete chat First chat"
+        tree.find(delete_id(0)).expect("more button").label,
+        "More options for First chat"
     );
 
-    // One press only arms the confirmation.
     harness.click_node(delete_id(0));
-    assert_eq!(harness.app().conversations.sessions.entries.len(), 2);
-    assert_eq!(
-        harness
-            .app()
-            .conversations
-            .sessions
-            .entries
-            .iter()
-            .map(Conversation::title)
-            .collect::<Vec<_>>(),
-        vec!["First chat".to_string(), "Second chat".to_string()]
-    );
+    let tree = harness.semantics().expect("chat menu");
+    assert_eq!(tree.find(MENU_DELETE).expect("menu item").label, "Delete");
+    assert_eq!(tree.focused, Some(MENU_DELETE));
 
-    // Escape resets it, so the next press arms again instead of deleting.
     harness.press_key(Key::Escape);
-    harness.click_node(delete_id(0));
-    assert_eq!(harness.app().conversations.sessions.entries.len(), 2);
+    let tree = harness.semantics().expect("closed menu");
+    assert!(tree.find(MENU_DELETE).is_none());
+    assert_eq!(tree.focused, Some(delete_id(0)));
+}
 
-    // The second press on the same row deletes it.
-    harness.click_node(delete_id(0));
+#[test]
+fn delete_in_the_menu_opens_the_confirmation_dialog() {
+    let mut harness = chat_harness();
+    open_delete_dialog(&mut harness);
+
+    let tree = harness.semantics().expect("delete dialog");
+    assert_eq!(
+        tree.find(DELETE_DIALOG_TITLE).expect("dialog title").label,
+        "Delete chat?"
+    );
+    let body = tree
+        .nodes
+        .iter()
+        .find(|node| node.label.starts_with("This will permanently delete"))
+        .expect("dialog body");
+    assert!(body.label.contains("First chat"));
+    assert_eq!(tree.find(DELETE_DIALOG).expect("dialog").role, Role::Dialog);
+    assert!(tree.find(DELETE_DIALOG).expect("dialog").modal);
+    assert_eq!(tree.focused, Some(DIALOG_CANCEL));
+}
+
+#[test]
+fn cancel_or_escape_leaves_the_chat_intact() {
+    let mut harness = chat_harness();
+    open_delete_dialog(&mut harness);
+    harness.click_node(DIALOG_CANCEL);
+    assert_eq!(harness.app().conversations.sessions.entries.len(), 2);
+    assert!(harness
+        .semantics()
+        .expect("closed dialog")
+        .find(DELETE_DIALOG)
+        .is_none());
+
+    open_delete_dialog(&mut harness);
+    harness.press_key(Key::Escape);
+    assert_eq!(harness.app().conversations.sessions.entries.len(), 2);
+    assert!(harness
+        .semantics()
+        .expect("closed dialog")
+        .find(DELETE_DIALOG)
+        .is_none());
+}
+
+#[test]
+fn delete_in_the_dialog_removes_the_chat() {
+    let mut harness = chat_harness();
+    open_delete_dialog(&mut harness);
+    harness.click_node(DIALOG_DELETE);
+
     let sessions = &harness.app().conversations.sessions;
     assert_eq!(sessions.entries.len(), 1);
     assert_eq!(sessions.entries[0].title(), "Second chat");
     assert_eq!(sessions.active, 0);
+    assert_eq!(harness.app().focused, Some(EDITOR));
+    assert!(harness
+        .semantics()
+        .expect("closed dialog")
+        .find(DELETE_DIALOG)
+        .is_none());
+}
+
+#[test]
+fn focus_stays_trapped_in_the_delete_dialog() {
+    let mut harness = chat_harness();
+    open_delete_dialog(&mut harness);
+    assert_eq!(
+        harness.semantics().expect("dialog").focused,
+        Some(DIALOG_CANCEL)
+    );
+
+    harness.press_key(Key::Tab);
+    assert_eq!(
+        harness.semantics().expect("dialog").focused,
+        Some(DIALOG_DELETE)
+    );
+    harness.press_key(Key::Tab);
+    assert_eq!(
+        harness.semantics().expect("dialog").focused,
+        Some(DIALOG_CANCEL)
+    );
+    harness.press_key_with(
+        Key::Tab,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        harness.semantics().expect("dialog").focused,
+        Some(DIALOG_DELETE)
+    );
+    assert!(harness.app().conversations.dialog_is_open());
+    assert_eq!(harness.app().conversations.sessions.entries.len(), 2);
 }
 
 #[test]
