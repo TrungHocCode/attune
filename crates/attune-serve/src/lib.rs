@@ -40,9 +40,9 @@ pub use chat::{
     parse_sse_line, ChatCancellation, ChatClient, ChatDelta, ChatStats, Message, SseEvent,
 };
 pub use launcher::{
-    fingerprint_of, fingerprint_of_gpu, launch, plan_serve, prepare_profile, resolve_model_file,
-    DownloadConsent, Measurement, PreparedProfile, ReadyReport, ServeDevice, ServeOptions,
-    ServePlan, Serving, CPU_OVERRIDE_NOTE, CPU_PROFILE_ON_GPU, NO_GPU_BUILD,
+    fingerprint_of, fingerprint_of_gpu, launch, missing_model_size, plan_serve, prepare_profile,
+    resolve_model_file, DownloadConsent, Measurement, PreparedProfile, ReadyReport, ServeDevice,
+    ServeOptions, ServePlan, Serving, CPU_OVERRIDE_NOTE, CPU_PROFILE_ON_GPU, NO_GPU_BUILD,
 };
 pub use local::{launch_local, LocalServing};
 pub use measure::{

@@ -7,8 +7,66 @@ use serde_json::Value;
 use uicraft::prelude::*;
 
 use super::{AttuneGuiApp, Tab, ID_NAV_HARDWARE};
-use crate::conversation_sessions::Sessions;
-use crate::conversations_view::{recent_id, EDITOR, MODEL, NEW_CHAT, SEND};
+use crate::conversation_sessions::{Conversation, Sessions};
+use crate::conversations_view::{delete_id, recent_id, EDITOR, MODEL, NEW_CHAT, SEND};
+
+#[test]
+fn delete_chat_requires_a_second_press_and_escape_resets_it() {
+    fn conversation(text: &str) -> Conversation {
+        Conversation {
+            messages: vec![attune_serve::Message {
+                role: "user".into(),
+                content: text.into(),
+            }],
+            ..Conversation::default()
+        }
+    }
+
+    let mut app = AttuneGuiApp::new();
+    let mut sessions = Sessions::local();
+    sessions.entries = vec![conversation("First chat"), conversation("Second chat")];
+    sessions.active = 0;
+    app.conversations.sessions = sessions;
+    let mut harness = TestHarness::new(
+        app,
+        Size {
+            width: 760.0,
+            height: 480.0,
+        },
+    );
+    let tree = harness.semantics().expect("chat sidebar");
+    assert_eq!(
+        tree.find(delete_id(0)).expect("delete button").label,
+        "Delete chat First chat"
+    );
+
+    // One press only arms the confirmation.
+    harness.click_node(delete_id(0));
+    assert_eq!(harness.app().conversations.sessions.entries.len(), 2);
+    assert_eq!(
+        harness
+            .app()
+            .conversations
+            .sessions
+            .entries
+            .iter()
+            .map(Conversation::title)
+            .collect::<Vec<_>>(),
+        vec!["First chat".to_string(), "Second chat".to_string()]
+    );
+
+    // Escape resets it, so the next press arms again instead of deleting.
+    harness.press_key(Key::Escape);
+    harness.click_node(delete_id(0));
+    assert_eq!(harness.app().conversations.sessions.entries.len(), 2);
+
+    // The second press on the same row deletes it.
+    harness.click_node(delete_id(0));
+    let sessions = &harness.app().conversations.sessions;
+    assert_eq!(sessions.entries.len(), 1);
+    assert_eq!(sessions.entries[0].title(), "Second chat");
+    assert_eq!(sessions.active, 0);
+}
 
 #[test]
 fn chat_without_a_managed_server_keeps_the_draft() {

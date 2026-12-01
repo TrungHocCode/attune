@@ -293,6 +293,37 @@ impl Sessions {
         self.save();
     }
 
+    /// Delete the conversation at `id`, cancelling its reply and keeping at
+    /// least one empty conversation.
+    pub fn delete(&mut self, id: usize) {
+        if id >= self.entries.len() {
+            return;
+        }
+        if self.job.as_ref().is_some_and(|job| job.session == id)
+            && let Some(job) = self.job.take()
+        {
+            let _ = job.take_update();
+            job.cancel.cancel();
+        }
+        self.entries.remove(id);
+        if let Some(job) = &mut self.job
+            && job.session > id
+        {
+            job.session -= 1;
+        }
+        if self.active > id {
+            self.active -= 1;
+        } else if self.active == id {
+            self.active = id.min(self.entries.len().saturating_sub(1));
+        }
+        if self.entries.is_empty() {
+            self.entries.push(Conversation::default());
+            self.active = 0;
+        }
+        self.dirty = true;
+        self.save();
+    }
+
     pub fn save(&mut self) {
         if !self.dirty {
             return;
@@ -416,4 +447,125 @@ fn write_history(path: &Path, entries: &[Conversation]) -> io::Result<()> {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conversation(text: &str) -> Conversation {
+        Conversation {
+            messages: vec![Message {
+                role: "user".into(),
+                content: text.into(),
+            }],
+            ..Conversation::default()
+        }
+    }
+
+    fn job(session: usize) -> ChatJob {
+        let cancel = ChatClient::new("http://127.0.0.1:1", None, None).cancellation();
+        ChatJob {
+            session,
+            cancel,
+            pending: Arc::new(Mutex::new(StreamUpdate::default())),
+            has_reply: false,
+        }
+    }
+
+    fn sessions(entries: Vec<Conversation>, active: usize) -> Sessions {
+        let mut sessions = Sessions::local();
+        sessions.entries = entries;
+        sessions.active = active;
+        sessions
+    }
+
+    #[test]
+    fn deleting_the_active_chat_stays_on_its_neighbour() {
+        let mut sessions = sessions(
+            vec![
+                conversation("one"),
+                conversation("two"),
+                conversation("three"),
+            ],
+            1,
+        );
+        sessions.delete(1);
+        assert_eq!(sessions.entries.len(), 2);
+        assert_eq!(sessions.active, 1);
+        assert_eq!(sessions.current().messages[0].content, "three");
+
+        // Deleting the last chat with none after it moves to the previous one.
+        sessions.active = 1;
+        sessions.delete(1);
+        assert_eq!(sessions.entries.len(), 1);
+        assert_eq!(sessions.active, 0);
+        assert_eq!(sessions.current().messages[0].content, "one");
+    }
+
+    #[test]
+    fn deleting_another_chat_keeps_the_active_one() {
+        let mut sessions = sessions(
+            vec![
+                conversation("one"),
+                conversation("two"),
+                conversation("three"),
+            ],
+            2,
+        );
+        sessions.delete(0);
+        assert_eq!(sessions.entries.len(), 2);
+        assert_eq!(sessions.active, 1);
+        assert_eq!(sessions.current().messages[0].content, "three");
+    }
+
+    #[test]
+    fn deleting_the_only_chat_leaves_one_empty_conversation() {
+        let mut sessions = sessions(vec![conversation("only")], 0);
+        sessions.delete(0);
+        assert_eq!(sessions.entries.len(), 1);
+        assert_eq!(sessions.active, 0);
+        assert!(sessions.current().messages.is_empty());
+        assert_eq!(sessions.current().title(), "New chat");
+    }
+
+    #[test]
+    fn deleting_a_chat_shifts_or_cancels_the_running_job() {
+        let mut sessions = sessions(
+            vec![
+                conversation("one"),
+                conversation("two"),
+                conversation("three"),
+            ],
+            0,
+        );
+        sessions.job = Some(job(2));
+        sessions.delete(0);
+        assert_eq!(sessions.job.as_ref().expect("job").session, 1);
+
+        sessions.delete(1);
+        assert!(sessions.job.is_none());
+    }
+
+    #[test]
+    fn deleting_a_chat_removes_it_from_the_history_file() {
+        let dir =
+            std::env::temp_dir().join(format!("attune-sessions-delete-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("test directory");
+        let path = dir.join("conversations.json");
+        let mut sessions = Sessions::open(Some(path.clone()));
+        sessions.entries = vec![conversation("first chat"), conversation("second chat")];
+        sessions.active = 0;
+        sessions.dirty = true;
+        sessions.save();
+        let before = fs::read_to_string(&path).expect("history");
+        assert!(before.contains("first chat"), "{before}");
+        assert!(before.contains("second chat"), "{before}");
+
+        sessions.delete(0);
+        let after = fs::read_to_string(&path).expect("history");
+        assert!(!after.contains("first chat"), "{after}");
+        assert!(after.contains("second chat"), "{after}");
+        fs::remove_dir_all(dir).expect("clean fixtures");
+    }
 }
