@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use attune_hal::HardwareInfo;
-use attune_serve::{launch_local, ServeDevice, ShutdownSignal};
+use attune_serve::{launch_local, ServeDevice, ServeError, ShutdownSignal};
 use uicraft::behaviors::{PopupOptions, PopupSide};
 use uicraft::prelude::*;
 
@@ -59,19 +59,29 @@ struct RunningModel {
 enum Status {
     Idle,
     Starting,
+    Downloading(u8),
     Running(RunningModel),
     Stopping,
+    /// Consent to download applies only to `profile`, the one that asked.
+    NeedsDownload {
+        profile: PathBuf,
+        size: u64,
+        message: String,
+    },
     Failed(String),
 }
 
 enum Update {
     Ready(RunningModel),
+    Progress(u64, u64),
+    NeedsDownload(u64),
     Finished(Result<(), String>),
 }
 
 struct Job {
     profile: PathBuf,
     device: ServeDevice,
+    download: bool,
     stop: ShutdownSignal,
     worker: JoinHandle<()>,
     updates: Receiver<Update>,
@@ -80,6 +90,7 @@ struct Job {
 struct Launch {
     profile: PathBuf,
     device: ServeDevice,
+    download: bool,
     hardware: Option<HardwareInfo>,
     proxy: Option<EventProxy>,
 }
@@ -212,7 +223,7 @@ impl ServeView {
         let profile_index = profile_index.unwrap_or_default();
         self.profile_page = profile_index / PROFILE_ROWS.len();
         let focus = match self.status {
-            Status::Starting => STOP,
+            Status::Starting | Status::Downloading(_) => STOP,
             Status::Stopping if self.pending.is_some() => STOP,
             Status::Stopping => MODEL,
             _ => slot.unwrap_or(MODEL),
@@ -230,7 +241,10 @@ impl ServeView {
     }
 
     pub fn is_transitioning(&self) -> bool {
-        matches!(self.status, Status::Starting | Status::Stopping)
+        matches!(
+            self.status,
+            Status::Starting | Status::Downloading(_) | Status::Stopping
+        )
     }
 
     /// Returns true when the selected profile is already serving.
@@ -239,6 +253,7 @@ impl ServeView {
         profile: &SavedProfile,
         hardware: Option<&HardwareInfo>,
         proxy: Option<EventProxy>,
+        download: bool,
     ) -> bool {
         if self.is_transitioning() {
             return false;
@@ -246,6 +261,7 @@ impl ServeView {
         let launch = Launch {
             profile: profile.path.clone(),
             device: self.profile_device(profile),
+            download,
             hardware: hardware.cloned(),
             proxy,
         };
@@ -260,6 +276,30 @@ impl ServeView {
             self.start(launch);
         }
         false
+    }
+
+    /// Start the selected profile; retries with download consent when the last
+    /// attempt reported that the model is not on disk.
+    fn start_selected(
+        &mut self,
+        profile: &SavedProfile,
+        hardware: Option<&HardwareInfo>,
+        proxy: Option<EventProxy>,
+    ) {
+        let download = self.download_offer(&profile.path).is_some();
+        self.choose_model(profile, hardware, proxy, download);
+    }
+
+    /// The download size offered for `profile`, if its last start needed one.
+    fn download_offer(&self, profile: &Path) -> Option<u64> {
+        match &self.status {
+            Status::NeedsDownload {
+                profile: asked,
+                size,
+                ..
+            } if asked == profile => Some(*size),
+            _ => None,
+        }
     }
 
     pub fn sync_focus(&mut self, focus: Option<NodeId>) {
@@ -278,6 +318,23 @@ impl ServeView {
                         self.status = Status::Running(model);
                         changed = true;
                     }
+                }
+                Ok(Update::Progress(done, total)) if job.download => {
+                    let percent = download_percent(done, total);
+                    if !matches!(self.status, Status::Downloading(current) if current == percent) {
+                        // At 100% the file is verified and llama-server is loading it.
+                        self.status = if percent == 100 {
+                            Status::Starting
+                        } else {
+                            Status::Downloading(percent)
+                        };
+                        changed = true;
+                    }
+                }
+                Ok(Update::Progress(..)) => {}
+                Ok(Update::NeedsDownload(size)) => {
+                    self.finish_needs_download(size);
+                    return true;
                 }
                 Ok(Update::Finished(result)) => {
                     self.finish(result);
@@ -298,6 +355,23 @@ impl ServeView {
             self.status = match (job.stop.is_requested(), result) {
                 (false, Err(error)) => Status::Failed(error),
                 _ => Status::Idle,
+            };
+            let _ = job.worker.join();
+        }
+        if let Some(launch) = self.pending.take() {
+            self.start(launch);
+        }
+    }
+
+    fn finish_needs_download(&mut self, size: u64) {
+        if let Some(job) = self.job.take() {
+            self.status = Status::NeedsDownload {
+                profile: job.profile.clone(),
+                size,
+                message: format!(
+                    "This profile's model is not downloaded yet ({}).",
+                    gigabytes(size)
+                ),
             };
             let _ = job.worker.join();
         }
@@ -327,6 +401,8 @@ impl ServeView {
             Some(STOP) => {
                 if let Some(job) = &self.job {
                     self.pending = None;
+                    // shortcut: stop takes effect after the download finishes,
+                    // upgrade when attune-fetch supports cancel
                     job.stop.request();
                     self.status = Status::Stopping;
                 }
@@ -334,7 +410,7 @@ impl ServeView {
             }
             Some(START) if !self.popup_is_open() && !self.is_transitioning() => {
                 profile.map(|profile| {
-                    self.choose_model(profile, hardware, cx.event_proxy());
+                    self.start_selected(profile, hardware, cx.event_proxy());
                     effects.push(Effect::SetFocus(STOP));
                     Route::RanSelectedProfile
                 })
@@ -403,6 +479,7 @@ impl ServeView {
         let Launch {
             profile,
             device,
+            download,
             hardware,
             proxy,
         } = launch;
@@ -417,32 +494,65 @@ impl ServeView {
                         proxy.wake(WAKE_SERVE);
                     }
                 };
-                let result = launch_local(path, device, hardware.as_ref(), &worker_stop).and_then(
-                    |server| {
+                let progress_sender = sender.clone();
+                let progress_proxy = proxy.clone();
+                let mut last_percent = None;
+                let mut progress = move |done: u64, total: u64| {
+                    let percent = download_percent(done, total);
+                    if last_percent == Some(percent) {
+                        return;
+                    }
+                    last_percent = Some(percent);
+                    let _ = progress_sender.send(Update::Progress(done, total));
+                    if let Some(proxy) = &progress_proxy {
+                        proxy.wake(WAKE_SERVE);
+                    }
+                };
+                let result = match launch_local(
+                    path,
+                    device,
+                    download,
+                    hardware.as_ref(),
+                    &worker_stop,
+                    &mut progress,
+                ) {
+                    Ok(server) => {
                         if worker_stop.is_requested() {
-                            return Ok(());
+                            Ok(())
+                        } else {
+                            publish(Update::Ready(RunningModel {
+                                endpoint: server.url(),
+                                profile: server.backend.profile.name.clone(),
+                                device: server.backend.device_label(),
+                                warnings: server.backend.warnings.clone(),
+                            }));
+                            server.run(&worker_stop)
                         }
-                        publish(Update::Ready(RunningModel {
-                            endpoint: server.url(),
-                            profile: server.backend.profile.name.clone(),
-                            device: server.backend.device_label(),
-                            warnings: server.backend.warnings.clone(),
-                        }));
-                        server.run(&worker_stop)
-                    },
-                );
-                publish(Update::Finished(result.map_err(|error| error.to_string())));
+                    }
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Err(ServeError::DownloadNeeded { size, .. }) => {
+                        publish(Update::NeedsDownload(size));
+                    }
+                    other => publish(Update::Finished(other.map_err(|error| error.to_string()))),
+                }
             });
         match worker {
             Ok(worker) => {
                 self.job = Some(Job {
                     profile,
                     device,
+                    download,
                     stop,
                     worker,
                     updates,
                 });
-                self.status = Status::Starting;
+                self.status = if download {
+                    Status::Downloading(0)
+                } else {
+                    Status::Starting
+                };
             }
             Err(error) => {
                 self.status = Status::Failed(format!("Could not start the server worker. {error}"))
@@ -502,16 +612,18 @@ impl ServeView {
             })
         });
         if profile.is_some() && !self.is_transitioning() && !selected_running {
-            let label = if self.endpoint().is_some() {
-                "Switch model"
+            let path = profile.map(|entry| entry.path.as_path());
+            let label = self.start_label(path);
+            let width = if path.and_then(|path| self.download_offer(path)).is_some() {
+                180.0
             } else {
-                "Start model"
+                104.0
             };
-            self.add_button(tree, ACTIONS, START, label, true, 104.0, t);
+            self.add_button(tree, ACTIONS, START, &label, true, width, t);
         }
         if self.job.is_some() {
             let (label, enabled) = match self.status {
-                Status::Starting => ("Cancel", true),
+                Status::Starting | Status::Downloading(_) => ("Cancel", true),
                 Status::Stopping if self.pending.is_some() => ("Cancel", true),
                 Status::Stopping => ("Stopping…", false),
                 _ => ("Stop model", true),
@@ -532,7 +644,7 @@ impl ServeView {
         let (status, color) = match (&self.status, &self.preference_error) {
             (Status::Running(model), _) => (format!("{} · {}", model.profile, model.device), color),
             (Status::Idle, Some(error)) => (error.clone(), t.warning),
-            _ => (status.to_owned(), color),
+            _ => (status, color),
         };
         let height = if matches!(self.status, Status::Failed(_)) {
             44.0
@@ -725,15 +837,27 @@ impl ServeView {
         self.sync_focus(self.focused);
     }
 
-    fn status_line(&self, reading_profiles: bool, t: &GeistTokens) -> (&str, Color) {
+    fn start_label(&self, profile: Option<&Path>) -> String {
+        match profile.and_then(|path| self.download_offer(path)) {
+            Some(size) => format!("Download {} and start", gigabytes(size)),
+            None if self.endpoint().is_some() => "Switch model".to_string(),
+            _ => "Start model".to_string(),
+        }
+    }
+
+    fn status_line(&self, reading_profiles: bool, t: &GeistTokens) -> (String, Color) {
         match &self.status {
-            Status::Idle if reading_profiles => ("Reading saved profiles…", t.fg_muted),
-            Status::Idle => ("Model stopped", t.fg_muted),
-            Status::Starting => ("Loading model…", t.fg_muted),
-            Status::Running(_) => ("Ready for conversations", t.success),
-            Status::Stopping if self.pending.is_some() => ("Switching model…", t.fg_muted),
-            Status::Stopping => ("Stopping model…", t.fg_muted),
-            Status::Failed(error) => (error.as_str(), t.warning),
+            Status::Idle if reading_profiles => ("Reading saved profiles…".to_string(), t.fg_muted),
+            Status::Idle => ("Model stopped".to_string(), t.fg_muted),
+            Status::Starting => ("Loading model…".to_string(), t.fg_muted),
+            Status::Downloading(percent) => (format!("Downloading model… {percent}%"), t.fg_muted),
+            Status::Running(_) => ("Ready for conversations".to_string(), t.success),
+            Status::Stopping if self.pending.is_some() => {
+                ("Switching model…".to_string(), t.fg_muted)
+            }
+            Status::Stopping => ("Stopping model…".to_string(), t.fg_muted),
+            Status::NeedsDownload { message, .. } => (message.clone(), t.fg_muted),
+            Status::Failed(error) => (error.clone(), t.warning),
         }
     }
 
@@ -760,7 +884,8 @@ impl ServeView {
         let (status, color) = self.status_line(reading_profiles, t);
         let status_height = match self.status {
             Status::Failed(_) => 48.0,
-            Status::Starting | Status::Stopping => 22.0,
+            Status::Starting | Status::Downloading(_) | Status::Stopping => 22.0,
+            Status::NeedsDownload { .. } => 22.0,
             _ if browsing && profiles.is_empty() => 22.0,
             _ => 0.0,
         };
@@ -771,10 +896,10 @@ impl ServeView {
         {
             "No saved models".to_owned()
         } else {
-            status.to_owned()
+            status
         };
         let action = match self.status {
-            Status::Starting => Some((STOP, "Cancel", 82.0)),
+            Status::Starting | Status::Downloading(_) => Some((STOP, "Cancel", 82.0)),
             Status::Stopping if self.pending.is_some() => Some((STOP, "Cancel", 82.0)),
             Status::Running(_) => Some((STOP, "Stop model", 106.0)),
             _ if browsing && profiles.is_empty() && !reading_profiles => {
@@ -985,7 +1110,7 @@ impl ServeView {
         tree: &mut UnstyledTree,
         parent: NodeId,
         id: NodeId,
-        label: &'static str,
+        label: &str,
         enabled: bool,
         width: f32,
         t: &GeistTokens,
@@ -998,7 +1123,7 @@ impl ServeView {
     fn make_button(
         &mut self,
         id: NodeId,
-        label: &'static str,
+        label: &str,
         enabled: bool,
         width: f32,
         t: &GeistTokens,
@@ -1008,7 +1133,7 @@ impl ServeView {
         if enabled {
             self.stops.push(id);
         }
-        Some(button_part(button, label, t.control_layout(width), t).interactive(enabled))
+        Some(button_part(button, label.to_owned(), t.control_layout(width), t).interactive(enabled))
     }
 }
 
@@ -1047,6 +1172,23 @@ fn on_off(enabled: bool) -> &'static str {
     } else {
         "off"
     }
+}
+
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
+fn download_percent(done: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    u8::try_from(
+        done.min(total)
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(100),
+    )
+    .unwrap_or(100)
 }
 
 fn serve_command(path: &Path, device: ServeDevice) -> String {
@@ -1094,5 +1236,66 @@ mod tests {
         let defaulted = ServeView::with_preferences(Some(FileStorage::open(&path)));
         assert_eq!(defaulted.profile_device(&first), ServeDevice::Auto);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_missing_model_offers_a_download_button_that_retries_with_consent() {
+        let profile = SavedProfile {
+            path: std::env::temp_dir().join("attune-gui-no-such-profile.json"),
+            profile: attune_profile::Profile::default(),
+        };
+        let other = SavedProfile {
+            path: std::env::temp_dir().join("attune-gui-other-profile.json"),
+            profile: attune_profile::Profile::default(),
+        };
+        let mut view = ServeView::with_preferences(None);
+        let (sender, updates) = mpsc::channel();
+        sender.send(Update::NeedsDownload(2_500_000_000)).unwrap();
+        view.job = Some(Job {
+            profile: profile.path.clone(),
+            device: ServeDevice::Auto,
+            download: false,
+            stop: ShutdownSignal::new(),
+            worker: thread::spawn(|| {}),
+            updates,
+        });
+        assert!(view.poll());
+        assert!(matches!(
+            view.status,
+            Status::NeedsDownload {
+                size: 2_500_000_000,
+                ..
+            }
+        ));
+        assert_eq!(
+            view.start_label(Some(&profile.path)),
+            "Download 2.5 GB and start"
+        );
+        // Consent never carries over to a different profile.
+        assert_eq!(view.start_label(Some(&other.path)), "Start model");
+        assert_eq!(view.download_offer(&other.path), None);
+
+        view.start_selected(&profile, None, None);
+        assert!(view.job.as_ref().expect("download job").download);
+    }
+
+    #[test]
+    fn download_progress_only_wakes_the_view_on_whole_percent_changes() {
+        let mut view = ServeView::with_preferences(None);
+        let (sender, updates) = mpsc::channel();
+        view.job = Some(Job {
+            profile: PathBuf::new(),
+            device: ServeDevice::Auto,
+            download: true,
+            stop: ShutdownSignal::new(),
+            worker: thread::spawn(|| {}),
+            updates,
+        });
+        sender.send(Update::Progress(3_700, 10_000)).unwrap();
+        assert!(view.poll());
+        assert!(matches!(view.status, Status::Downloading(37)));
+        sender.send(Update::Progress(3_750, 10_000)).unwrap();
+        assert!(!view.poll());
+        assert!(matches!(view.status, Status::Downloading(37)));
     }
 }

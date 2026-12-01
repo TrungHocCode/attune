@@ -36,14 +36,19 @@ impl LocalServing {
 
 /// Launch a saved profile for an application, with OS-selected loopback ports.
 ///
-/// The application chooses when to stop through `shutdown`. The profile must
-/// reference a local model. Cached hardware identity can be reused, and
-/// available RAM is measured again before launch.
+/// The application chooses when to stop through `shutdown`. When `download` is
+/// true, a missing model with a pinned source is downloaded (with `progress`
+/// reporting bytes done/total) instead of failing with
+/// [`ServeError::DownloadNeeded`]. The profile must reference a local model.
+/// Cached hardware identity can be reused, and available RAM is measured again
+/// before launch.
 pub fn launch_local(
     profile: PathBuf,
     device: ServeDevice,
+    download: bool,
     hardware: Option<&HardwareInfo>,
     shutdown: &ShutdownSignal,
+    progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<LocalServing, ServeError> {
     let options = ServeOptions {
         profile,
@@ -53,10 +58,14 @@ pub fn launch_local(
         port: 0,
         timeout: Duration::from_secs(90),
         force: false,
-        download: DownloadConsent::No,
+        download: if download {
+            DownloadConsent::Yes
+        } else {
+            DownloadConsent::No
+        },
         progress: |_, _| {},
     };
-    let backend = launch_backend(&options, hardware, shutdown, true)?;
+    let backend = launch_backend(&options, hardware, shutdown, true, progress)?;
     let proxy = Proxy::bind(&ProxyConfig {
         listen: LOOPBACK.into(),
         listen_port: 0,

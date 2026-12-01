@@ -1033,6 +1033,7 @@ impl App for AttuneGuiApp {
                             profile,
                             self.hardware.as_ref().ok(),
                             cx.event_proxy(),
+                            false,
                         ) {
                             self.close_model_popup(cx, Some(conversations_view::EDITOR));
                             next_focus = Some(Some(conversations_view::EDITOR));

@@ -223,12 +223,15 @@ pub fn resolve_model_file(
                 attune_profile::display_path(&dest)
             );
             if matches!(consent, DownloadConsent::No) {
-                return Err(ServeError::InvalidConfig(format!(
-                    "model file `{}` is missing or has the wrong size; pass --yes to download \
-                     {size_gb:.1} GB from {url} to {}",
-                    attune_profile::display_path(&path),
-                    attune_profile::display_path(&dest)
-                )));
+                return Err(ServeError::DownloadNeeded {
+                    size: source.size,
+                    message: format!(
+                        "model file `{}` is missing or has the wrong size; pass --yes to download \
+                         {size_gb:.1} GB from {url} to {}",
+                        attune_profile::display_path(&path),
+                        attune_profile::display_path(&dest)
+                    ),
+                });
             }
             let mut confirm = |size: u64| match consent {
                 // `--yes` still shows exactly what will be fetched and where.
@@ -646,7 +649,8 @@ fn gpu_identity<'a>(devices: &'a [GpuDevice], preferred: Option<&str>) -> Option
 /// On any error after spawn the [`ServerGuard`] is dropped, so a health failure
 /// never leaves `llama-server` running.
 pub fn launch(options: &ServeOptions) -> Result<Serving, ServeError> {
-    launch_backend(options, None, &ShutdownSignal::new(), false)
+    let mut progress = options.progress;
+    launch_backend(options, None, &ShutdownSignal::new(), false, &mut progress)
 }
 
 pub(crate) fn launch_backend(
@@ -654,6 +658,7 @@ pub(crate) fn launch_backend(
     detected_hardware: Option<&HardwareInfo>,
     shutdown: &ShutdownSignal,
     managed: bool,
+    progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Serving, ServeError> {
     let host = options.host.trim();
     if host.is_empty() {
@@ -700,10 +705,7 @@ pub(crate) fn launch_backend(
     } else {
         PathBuf::new()
     };
-    let progress = options.progress;
-    resolve_model_file(&mut profile, &home, options.download, &mut |done, total| {
-        progress(done, total)
-    })?;
+    resolve_model_file(&mut profile, &home, options.download, progress)?;
 
     let explicit = explicit_llama_server(options);
     let install_home = attune_fetch::home_dir().ok();
@@ -1178,7 +1180,7 @@ mod tests {
             &directory,
             "#!/bin/sh\necho 'cannot load model' >&2\nexit 9\n",
         );
-        let result = launch_backend(&options, None, &ShutdownSignal::new(), true);
+        let result = launch_backend(&options, None, &ShutdownSignal::new(), true, &mut |_, _| {});
         assert!(
             matches!(result, Err(ServeError::Backend(BackendError::Exited { status, detail }))
             if status.code() == Some(9) && detail.contains("cannot load model"))
@@ -1198,7 +1200,9 @@ mod tests {
         );
         let stop = ShutdownSignal::new();
         let signal = stop.clone();
-        let worker = std::thread::spawn(move || launch_backend(&options, None, &signal, true));
+        let worker = std::thread::spawn(move || {
+            launch_backend(&options, None, &signal, true, &mut |_, _| {})
+        });
         let marker = directory.join("llama-server.pid");
         let limit = Instant::now() + Duration::from_secs(5);
         while !marker.exists() && Instant::now() < limit {
@@ -1227,6 +1231,28 @@ mod tests {
         assert!(
             err.to_string().contains("pass --yes to download 2.5 GB"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn a_missing_model_reports_the_download_that_consent_would_start() {
+        let home = temp_home("download-needed");
+        let mut profile =
+            download_profile("~/.attune/models/org/repo-GGUF/m.gguf", Some(2_500_000_000));
+        let err = resolve_model_file(&mut profile, &home, DownloadConsent::No, &mut |_, _| {})
+            .expect_err("must not download");
+        let text = err.to_string();
+        let ServeError::DownloadNeeded { size, message } = err else {
+            panic!("expected a typed download request, got {text}");
+        };
+        assert_eq!(size, 2_500_000_000);
+        assert!(
+            message.contains("pass --yes to download 2.5 GB"),
+            "{message}"
+        );
+        assert!(
+            text.starts_with("invalid serve configuration: model file `"),
+            "{text}"
         );
     }
 

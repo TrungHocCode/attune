@@ -82,6 +82,14 @@ pub enum ServeError {
     /// The caller supplied settings the launcher cannot use.
     #[error("invalid serve configuration: {0}")]
     InvalidConfig(String),
+    /// The profile's model is missing and downloading it needs consent.
+    #[error("invalid serve configuration: {message}")]
+    DownloadNeeded {
+        /// Size of the model that would be downloaded, in bytes.
+        size: u64,
+        /// The rest of the user-facing message.
+        message: String,
+    },
     /// The proxy listener could not be bound or served.
     #[error("proxy: {0}")]
     Proxy(String),

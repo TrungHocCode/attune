@@ -12,10 +12,11 @@ pub fn button_style(tokens: &GeistTokens) -> Style {
 
 pub fn button_part(
     button: &Button,
-    label: &'static str,
+    label: impl Into<std::borrow::Cow<'static, str>>,
     layout: taffy::Style,
     tokens: &GeistTokens,
 ) -> PartSpec {
+    let label = label.into();
     PartSpec::new(button.id())
         .layout(layout)
         .interactive(true)
@@ -24,7 +25,7 @@ pub fn button_part(
                 .with_flag(PartStateFlags::PRESSED, button.is_pressed())
                 .with_flag(PartStateFlags::DISABLED, button.is_disabled()),
         )
-        .text(label)
+        .text(label.clone())
         .semantics(button.semantics_node(label, Rect::default()))
         .style(button_style(tokens))
 }
