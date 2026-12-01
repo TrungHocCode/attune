@@ -31,6 +31,13 @@ pub struct ChatStats {
     pub tokens: u64,
     /// Decode speed in tokens per second.
     pub tokens_per_s: f64,
+    /// Tokens in the whole conversation after this reply.
+    ///
+    /// llama-server reports the cached prefix (`cache_n`), the prompt
+    /// (`prompt_n`) and the generated tokens (`predicted_n`) separately. The
+    /// sum is what the next reply starts from, so it is also what the context
+    /// meter shows.
+    pub context_tokens: u64,
 }
 
 /// What a single SSE line means.
@@ -46,6 +53,8 @@ pub enum SseEvent {
     Timings {
         predicted_n: u64,
         predicted_per_second: f64,
+        /// `cache_n + prompt_n + predicted_n`.
+        context_tokens: u64,
     },
     /// Anything else: empty lines, `:` comments, keep-alives, unknown chunks.
     Ignore,
@@ -75,9 +84,17 @@ pub fn parse_sse_line(line: &str) -> SseEvent {
             .get("predicted_per_second")
             .and_then(serde_json::Value::as_f64);
         if let (Some(predicted_n), Some(predicted_per_second)) = (n, rate) {
+            let field = |name: &str| {
+                timings
+                    .get(name)
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            };
+            let context_tokens = field("cache_n") + field("prompt_n") + predicted_n;
             return SseEvent::Timings {
                 predicted_n,
                 predicted_per_second,
+                context_tokens,
             };
         }
     }
@@ -283,7 +300,7 @@ impl ChatClient {
         let mut line = String::new();
         let mut assistant = String::new();
         let mut chunks: u64 = 0;
-        let mut timings: Option<(u64, f64)> = None;
+        let mut timings: Option<(u64, f64, u64)> = None;
 
         loop {
             if self.cancelled.load(Ordering::Acquire) {
@@ -309,7 +326,8 @@ impl ChatClient {
                 SseEvent::Timings {
                     predicted_n,
                     predicted_per_second,
-                } => timings = Some((predicted_n, predicted_per_second)),
+                    context_tokens,
+                } => timings = Some((predicted_n, predicted_per_second, context_tokens)),
                 SseEvent::Ignore => {}
             }
         }
@@ -319,9 +337,10 @@ impl ChatClient {
         }
 
         let stats = match timings {
-            Some((tokens, tokens_per_s)) => ChatStats {
+            Some((tokens, tokens_per_s, context_tokens)) => ChatStats {
                 tokens,
                 tokens_per_s,
+                context_tokens,
             },
             None => {
                 let seconds = started.elapsed().as_secs_f64();
@@ -332,6 +351,8 @@ impl ChatClient {
                     } else {
                         0.0
                     },
+                    // Without timings only the generated chunks are known.
+                    context_tokens: chunks,
                 }
             }
         };
@@ -346,6 +367,63 @@ impl ChatClient {
         });
         Ok(stats)
     }
+
+    /// Send one complete (non-streamed) request and return the reply text.
+    ///
+    /// The GUI uses this to summarize an over-long conversation. It posts the
+    /// same OpenAI-compatible shape as [`ChatClient::send`] but reads
+    /// `choices[0].message.content` from a single JSON body instead of SSE.
+    pub fn complete(&self, messages: &[Message]) -> Result<String, ServeError> {
+        let body = serde_json::json!({
+            "model": "attune",
+            "stream": false,
+            "messages": messages,
+        })
+        .to_string();
+
+        let endpoint = format!("{}/v1/chat/completions", self.url.trim_end_matches('/'));
+        let mut request = self
+            .agent
+            .post(endpoint.as_str())
+            .header("Content-Type", "application/json");
+        if let Some(key) = &self.api_key {
+            request = request.header("Authorization", format!("Bearer {key}"));
+        }
+        let response = request
+            .send(body.as_str())
+            .map_err(|error| map_send_error(error, &self.url))?;
+        let status = response.status().as_u16();
+        let mut response = response;
+        let detail = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| ServeError::Chat(format!("reading response: {error}")))?;
+        if !(200..300).contains(&status) {
+            return Err(http_error(status, &detail));
+        }
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(ServeError::Chat("request cancelled".into()));
+        }
+        let value: serde_json::Value = serde_json::from_str(&detail)
+            .map_err(|error| ServeError::Chat(format!("reading response: {error}")))?;
+        value
+            .pointer("/choices/0/message/content")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| ServeError::Chat("server returned an empty summary".into()))
+    }
+}
+
+/// Turn a non-2xx llama-server response into the chat error the UI reports.
+fn http_error(status: u16, detail: &str) -> ServeError {
+    let snippet: String = detail.chars().take(300).collect();
+    let hint = if status == 401 {
+        " (check --api-key)"
+    } else {
+        ""
+    };
+    ServeError::Chat(format!("server returned HTTP {status}{hint}: {snippet}"))
 }
 
 /// A local client: never route through `HTTP(S)_PROXY`.
@@ -435,6 +513,7 @@ mod tests {
             SseEvent::Timings {
                 predicted_n: 5,
                 predicted_per_second: 12.5,
+                context_tokens: 5,
             }
         );
         assert_eq!(parse_sse_line("data: {not json"), SseEvent::Ignore);
@@ -442,5 +521,33 @@ mod tests {
             parse_sse_line(r#"data: {"timings":{"predicted_n":5}}"#),
             SseEvent::Ignore
         );
+    }
+
+    #[test]
+    fn context_tokens_include_the_cached_prefix_and_the_prompt() {
+        assert_eq!(
+            parse_sse_line(
+                r#"data: {"choices":[],"timings":{"cache_n":1024,"prompt_n":320,"predicted_n":56,"predicted_per_second":12.5}}"#
+            ),
+            SseEvent::Timings {
+                predicted_n: 56,
+                predicted_per_second: 12.5,
+                context_tokens: 1400,
+            }
+        );
+    }
+
+    #[test]
+    fn recognises_a_context_overflow_error() {
+        let overflow = ServeError::Chat(
+            "server returned HTTP 400: {\"error\":{\"type\":\"exceed_context_size_error\"}}".into(),
+        );
+        assert!(overflow.is_context_overflow());
+        let plain = ServeError::Chat(
+            "server returned HTTP 400: {\"error\":\"the request exceeds the available context size\"}"
+                .into(),
+        );
+        assert!(plain.is_context_overflow());
+        assert!(!ServeError::Chat("server returned HTTP 500".into()).is_context_overflow());
     }
 }

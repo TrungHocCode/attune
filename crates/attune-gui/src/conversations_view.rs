@@ -30,6 +30,16 @@ const OLDER: NodeId = NodeId(817);
 pub(crate) const EMPTY: NodeId = NodeId(818);
 const HEADER: NodeId = NodeId(819);
 const CONNECTION: NodeId = NodeId(820);
+pub(crate) const METER: NodeId = NodeId(821);
+pub(crate) const SUMMARY_NOTE: NodeId = NodeId(822);
+pub(crate) const SUMMARY_TEXT: NodeId = NodeId(823);
+pub(crate) const BANNER: NodeId = NodeId(824);
+pub(crate) const BANNER_TEXT: NodeId = NodeId(825);
+const BANNER_HINT: NodeId = NodeId(826);
+const BANNER_ACTIONS: NodeId = NodeId(827);
+pub(crate) const BANNER_NEW: NodeId = NodeId(828);
+pub(crate) const BANNER_FORGET: NodeId = NodeId(829);
+pub(crate) const BANNER_SUMMARIZE: NodeId = NodeId(830);
 pub(crate) const CHAT_MENU: NodeId = NodeId(900);
 pub(crate) const MENU_DELETE: NodeId = NodeId(901);
 const CHAT_DIALOG_ROOT: NodeId = NodeId(910);
@@ -45,9 +55,12 @@ const RECENT_ROW_BASE: u64 = 1 << 48;
 const DELETE_BASE: u64 = 1 << 49;
 const RECENT_BASE: u64 = 1 << 50;
 const MESSAGE_BASE: u64 = 1 << 51;
+const DIVIDER_BASE: u64 = 1 << 52;
 const EMPTY_LABEL: &str = "Start a conversation";
 const PLACEHOLDER: &str = "Message your local model";
+const DIVIDER_LABEL: &str = "Earlier messages are outside the model's memory";
 const MESSAGE_GAP: f64 = 22.0;
+const DIVIDER_HEIGHT: f64 = 34.0;
 const MESSAGE_PADDING: f64 = 14.0;
 const LABEL_HEIGHT: f64 = 20.0;
 const CONTROL_PADDING: f32 = 8.0;
@@ -85,6 +98,11 @@ pub(crate) struct ConversationsView {
     new: Button,
     newer: Button,
     older: Button,
+    summary_note: Button,
+    summary_expanded: bool,
+    banner_new: Button,
+    banner_forget: Button,
+    banner_summarize: Button,
     recent: Vec<RecentRow>,
     menu: Option<usize>,
     dialog: Option<DeleteDialog>,
@@ -140,6 +158,11 @@ impl ConversationsView {
             new: Button::new(NEW_CHAT),
             newer: Button::new(NEWER),
             older: Button::new(OLDER),
+            summary_note: Button::new(SUMMARY_NOTE),
+            summary_expanded: false,
+            banner_new: Button::new(BANNER_NEW),
+            banner_forget: Button::new(BANNER_FORGET),
+            banner_summarize: Button::new(BANNER_SUMMARIZE),
             recent: Vec::new(),
             menu: None,
             dialog: None,
@@ -162,12 +185,30 @@ impl ConversationsView {
     }
 
     pub fn owns_panel_focus(&self) -> bool {
-        self.focused
-            .is_some_and(|id| [EDITOR, SEND, MODEL, LATEST, TRANSCRIPT, SCROLLBAR].contains(&id))
+        self.focused.is_some_and(|id| {
+            [
+                EDITOR,
+                SEND,
+                MODEL,
+                LATEST,
+                TRANSCRIPT,
+                SCROLLBAR,
+                SUMMARY_NOTE,
+                BANNER_NEW,
+                BANNER_FORGET,
+                BANNER_SUMMARIZE,
+            ]
+            .contains(&id)
+        })
     }
 
     pub fn hidden_focus(&self, id: NodeId, tree: &UnstyledTree, collapsed: bool) -> Option<NodeId> {
-        if (id.0 >= DELETE_BASE || matches!(id, NEWER | OLDER))
+        if (matches!(id, BANNER_NEW | BANNER_FORGET | BANNER_SUMMARIZE)
+            && !self.sessions.needs_context_banner())
+            || (id == SUMMARY_NOTE && self.sessions.current().summary.trim().is_empty())
+        {
+            Some(EDITOR)
+        } else if (id.0 >= DELETE_BASE || matches!(id, NEWER | OLDER))
             && !self.sidebar_focus_stops(collapsed).any(|stop| stop == id)
         {
             Some(NEW_CHAT)
@@ -212,10 +253,19 @@ impl ConversationsView {
     }
 
     pub fn panel_focus_stops(&self, tree: &UnstyledTree) -> impl Iterator<Item = NodeId> {
+        let banner = self.sessions.needs_context_banner();
+        let summary = !self.sessions.current().summary.trim().is_empty();
         [
             (TRANSCRIPT, !self.messages.is_empty()),
             (SCROLLBAR, self.thumb_rect().is_some()),
             (LATEST, tree.bounds_of(LATEST).is_some()),
+            (SUMMARY_NOTE, summary),
+            (BANNER_NEW, banner),
+            (BANNER_FORGET, banner),
+            (
+                BANNER_SUMMARIZE,
+                banner && !self.banner_summarize.is_disabled(),
+            ),
             (EDITOR, true),
             (MODEL, true),
             (SEND, !self.send.is_disabled()),
@@ -233,6 +283,10 @@ impl ConversationsView {
             &mut self.new,
             &mut self.newer,
             &mut self.older,
+            &mut self.summary_note,
+            &mut self.banner_new,
+            &mut self.banner_forget,
+            &mut self.banner_summarize,
             &mut self.menu_delete,
             &mut self.dialog_cancel,
             &mut self.dialog_delete,
@@ -593,6 +647,10 @@ impl ConversationsView {
             effects.extend(edit);
             effects.extend(self.send.handle_event(event));
             effects.extend(self.model.handle_event(event));
+            effects.extend(self.summary_note.handle_event(event));
+            effects.extend(self.banner_new.handle_event(event));
+            effects.extend(self.banner_forget.handle_event(event));
+            effects.extend(self.banner_summarize.handle_event(event));
             if !self.following || self.latest.is_focused() {
                 effects.extend(self.latest.handle_event(event));
             }
@@ -607,15 +665,38 @@ impl ConversationsView {
         });
         let mut route = None;
         match activated {
-            Some(NEW_CHAT) => {
+            Some(NEW_CHAT | BANNER_NEW) => {
                 let old = self.sessions.active;
                 self.sessions.new_chat();
                 self.recent_page = 0;
                 if old != self.sessions.active {
                     effects.extend(self.restore_draft());
                 }
+                self.summary_expanded = false;
                 effects.push(Effect::SetFocus(EDITOR));
                 route = Some(Route::Conversation);
+            }
+            Some(SUMMARY_NOTE) => {
+                self.summary_expanded = !self.summary_expanded;
+                effects.push(Effect::RequestRedraw);
+            }
+            Some(BANNER_FORGET) => {
+                if self.sessions.forget_oldest() {
+                    let retry =
+                        self.sessions.current().retry && self.editor.text().trim().is_empty();
+                    if retry {
+                        self.sessions.start(true, cx.event_proxy());
+                    }
+                    self.following = true;
+                }
+                effects.push(Effect::SetFocus(EDITOR));
+                effects.push(Effect::RequestRedraw);
+            }
+            Some(BANNER_SUMMARIZE) => {
+                if self.sessions.start_summary(cx.event_proxy()) {
+                    self.following = true;
+                }
+                effects.push(Effect::RequestRedraw);
             }
             Some(NEWER) => self.recent_page = self.recent_page.saturating_sub(1),
             Some(OLDER) => self.recent_page += 1,
@@ -984,6 +1065,40 @@ impl ConversationsView {
             ),
         );
 
+        if !current.summary.trim().is_empty() {
+            let summary = current.summary.trim().to_owned();
+            let mut note_layout = row(28.0);
+            note_layout.size.width = taffy::Dimension::length(260.0);
+            note_layout.flex_shrink = 0.0;
+            let label = if self.summary_expanded {
+                "Hide summary"
+            } else {
+                "Summary of earlier conversation"
+            };
+            let mut part = control(
+                &self.summary_note,
+                label,
+                None,
+                false,
+                false,
+                false,
+                note_layout,
+                t,
+            );
+            let mut semantics = self
+                .summary_note
+                .semantics_node(label, Rect::default())
+                .with_expanded(self.summary_expanded);
+            if self.summary_expanded {
+                semantics = semantics.with_controls([SUMMARY_TEXT]);
+            }
+            part.semantics = Some(semantics);
+            tree.add_part(Some(PANEL), part);
+            if self.summary_expanded {
+                tree.add_part(Some(PANEL), summary_body_part(&summary, t));
+            }
+        }
+
         let mut layout = row(0.0);
         layout.size.height = taffy::Dimension::auto();
         layout.flex_grow = 1.0;
@@ -1057,6 +1172,10 @@ impl ConversationsView {
                         .with_live(LiveRegion::Polite),
                 ),
             );
+        }
+
+        if self.sessions.needs_context_banner() {
+            self.build_banner(tree, t);
         }
 
         let mut layout = flex_col(8.0);
@@ -1145,8 +1264,37 @@ impl ConversationsView {
         }
         model_part.semantics = Some(semantics);
         tree.add_part(Some(TOOLS), model_part);
+        if self.sessions.context_window.is_some() {
+            let used = self.sessions.context_used();
+            let window = u64::from(self.sessions.context_window());
+            let color = match context_level(used, window) {
+                ContextLevel::Normal => t.fg_muted,
+                ContextLevel::Warning => t.warning,
+                ContextLevel::Full => t.danger,
+            };
+            let text = format!(
+                "{} / {} tokens",
+                compact_tokens(used),
+                compact_tokens(window)
+            );
+            let accessible = format!(
+                "Context {} of {} tokens",
+                thousands(used),
+                thousands(window)
+            );
+            let mut meter_layout = row(32.0);
+            meter_layout.size.width = taffy::Dimension::length(116.0);
+            meter_layout.flex_shrink = 0.0;
+            tree.add_part(
+                Some(TOOLS),
+                caption(METER, text, meter_layout, color, 12.0, 500).semantics(
+                    SemanticsNode::new(METER, Role::Status, accessible)
+                        .with_live(LiveRegion::Polite),
+                ),
+            );
+        }
         let generating = self.sessions.is_generating_here();
-        let can_retry = current.retry && self.editor.text().trim().is_empty();
+        let can_retry = self.sessions.current().retry && self.editor.text().trim().is_empty();
         let was_disabled = self.send.is_disabled();
         let _ = self.send.set_disabled(
             !generating
@@ -1171,6 +1319,72 @@ impl ConversationsView {
             Some(TOOLS),
             control(&self.send, action, None, false, false, true, send_layout, t),
         );
+    }
+
+    fn build_banner(&mut self, tree: &mut UnstyledTree, t: &GeistTokens) {
+        let window = self.sessions.context_window();
+        let text = format!(
+            "This chat is longer than the model can remember ({} tokens).",
+            compact_tokens(u64::from(window))
+        );
+        let mut layout = flex_col(6.0);
+        layout.padding = taffy::Rect::length(10.0);
+        layout.size.width = taffy::Dimension::percent(1.0);
+        layout.flex_shrink = 0.0;
+        tree.add_part(
+            Some(PANEL),
+            PartSpec::new(BANNER)
+                .layout(layout)
+                .style(
+                    Style::new().base(
+                        BoxStyle::new()
+                            .bg(t.surface_elevated)
+                            .radius(10.0)
+                            .border(1.0, t.warning),
+                    ),
+                )
+                .semantics(SemanticsNode::new(BANNER, Role::Alert, "Context full")),
+        );
+        tree.add_part(
+            Some(BANNER),
+            caption(BANNER_TEXT, text.clone(), row(20.0), t.fg, 13.0, 600).semantics(
+                SemanticsNode::new(BANNER_TEXT, Role::Status, text).with_live(LiveRegion::Polite),
+            ),
+        );
+        if self.sessions.has_old_window() {
+            let hint = "Re-tune this profile to get a larger window.";
+            tree.add_part(
+                Some(BANNER),
+                caption(BANNER_HINT, hint, row(18.0), t.fg_muted, 12.0, 400).semantics(
+                    SemanticsNode::new(BANNER_HINT, Role::Status, hint)
+                        .with_live(LiveRegion::Polite),
+                ),
+            );
+        }
+        tree.add_part(
+            Some(BANNER),
+            PartSpec::new(BANNER_ACTIONS)
+                .layout(flex_row(8.0))
+                .semantics(SemanticsNode::new(
+                    BANNER_ACTIONS,
+                    Role::Group,
+                    "Continue the chat",
+                )),
+        );
+        let summarize_ready = self.sessions.has_server() && !self.sessions.is_busy();
+        let _ = self.banner_summarize.set_disabled(!summarize_ready);
+        for (button, label, width) in [
+            (&self.banner_new, "New chat", 88.0),
+            (&self.banner_forget, "Continue, forget oldest", 168.0),
+            (&self.banner_summarize, "Summarize and continue", 168.0),
+        ] {
+            let mut layout = row(30.0);
+            layout.size.width = taffy::Dimension::length(width);
+            tree.add_part(
+                Some(BANNER_ACTIONS),
+                control(button, label, None, false, false, false, layout, t),
+            );
+        }
     }
 
     pub fn layout(
@@ -1198,9 +1412,13 @@ impl ConversationsView {
             self.messages.clear();
         }
         let entries = &self.sessions.current().messages;
+        let context_start = self.sessions.current().context_start;
         let mut top = 12.0;
         self.messages.truncate(entries.len());
         for (index, message) in entries.iter().enumerate() {
+            if context_start > 0 && index == context_start {
+                top += DIVIDER_HEIGHT;
+            }
             let text_width = message_width(width, &message.role);
             let style = body_style(t);
             let bytes = message.content.len();
@@ -1388,15 +1606,51 @@ impl ConversationsView {
             );
         }
         let messages = &self.sessions.current().messages;
+        let context_start = self.sessions.current().context_start;
         for (index, layout, rect) in self.visible_messages() {
             let message = &messages[index];
+            let dimmed = index < context_start;
+            if context_start > 0 && index == context_start {
+                let divider = Rect {
+                    x: rect.x,
+                    y: rect.y - DIVIDER_HEIGHT,
+                    width: rect.width,
+                    height: DIVIDER_HEIGHT,
+                };
+                cx.draw_text_centered(
+                    Rect {
+                        y: divider.y + 4.0,
+                        height: 18.0,
+                        ..divider
+                    },
+                    DIVIDER_LABEL,
+                    TextStyle::new(11.0, GeistTokens::rgb(t.fg_muted)),
+                );
+                cx.fill_rounded_rect(
+                    Rect {
+                        y: divider.y + divider.height - 6.0,
+                        height: 1.0,
+                        ..divider
+                    },
+                    0.0,
+                    t.border,
+                );
+            }
             let user = message.role == "user";
             let mut rect = rect;
             if user {
                 let width = layout.text_width + MESSAGE_PADDING * 2.0;
                 rect.x += rect.width - width;
                 rect.width = width;
-                cx.fill_rounded_rect(rect, 12.0, t.surface_elevated);
+                cx.fill_rounded_rect(
+                    rect,
+                    12.0,
+                    if dimmed {
+                        t.surface
+                    } else {
+                        t.surface_elevated
+                    },
+                );
                 rect = inset(rect, MESSAGE_PADDING, MESSAGE_PADDING);
             }
             let sender = if user { "You" } else { "Assistant" };
@@ -1406,7 +1660,11 @@ impl ConversationsView {
                     ..rect
                 },
                 sender,
-                TextStyle::new(12.0, GeistTokens::rgb(t.fg_muted)).weight(600),
+                TextStyle::new(
+                    12.0,
+                    GeistTokens::rgb(if dimmed { t.fg_disabled } else { t.fg_muted }),
+                )
+                .weight(600),
             );
             cx.draw_text_left(
                 Rect {
@@ -1415,7 +1673,11 @@ impl ConversationsView {
                     ..rect
                 },
                 &message.content,
-                body_style(t),
+                if dimmed {
+                    TextStyle::new(14.0, GeistTokens::rgb(t.fg_muted)).line_height(1.5)
+                } else {
+                    body_style(t)
+                },
             );
         }
         if let Some(thumb) = self.thumb_rect() {
@@ -1498,6 +1760,19 @@ impl ConversationsView {
             children.push(EMPTY);
         }
         for (index, _, rect) in self.visible_messages() {
+            if self.sessions.current().context_start > 0
+                && index == self.sessions.current().context_start
+            {
+                let divider_id = NodeId(DIVIDER_BASE + index as u64);
+                tree.push(
+                    SemanticsNode::new(divider_id, Role::Label, DIVIDER_LABEL).with_bounds(Rect {
+                        y: rect.y - DIVIDER_HEIGHT,
+                        height: DIVIDER_HEIGHT,
+                        ..rect
+                    }),
+                );
+                children.push(divider_id);
+            }
             let message = &self.sessions.current().messages[index];
             let label = if message.role == "user" {
                 "You"
@@ -1928,6 +2203,97 @@ fn inset(rect: Rect, x: f64, y: f64) -> Rect {
 
 fn body_style(t: &GeistTokens) -> TextStyle {
     TextStyle::new(14.0, GeistTokens::rgb(t.fg)).line_height(1.5)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContextLevel {
+    Normal,
+    Warning,
+    Full,
+}
+
+/// Thresholds for the composer meter: muted below 80%, warning from 80%,
+/// danger once the window is effectively full (95%).
+pub(crate) fn context_level(used: u64, window: u64) -> ContextLevel {
+    if window == 0 {
+        return ContextLevel::Normal;
+    }
+    let ratio = used as f64 / window as f64;
+    if ratio >= 0.95 {
+        ContextLevel::Full
+    } else if ratio >= 0.8 {
+        ContextLevel::Warning
+    } else {
+        ContextLevel::Normal
+    }
+}
+
+/// `1600` → `1.6k`, `2048` → `2k`, `16384` → `16k`. Windows come from
+/// `n_ctx` in powers of two, so using 1024 keeps them round.
+pub(crate) fn compact_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    let value = tokens as f64 / 1_024.0;
+    let text = if value < 10.0 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.0}")
+    };
+    let text = text.trim_end_matches(".0");
+    format!("{text}k")
+}
+
+/// `1600` → `1.6 thousand`, `2048` → `2 thousand`.
+fn thousands(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    let value = tokens as f64 / 1_024.0;
+    let text = if value < 10.0 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.0}")
+    };
+    format!("{} thousand", text.trim_end_matches(".0"))
+}
+
+fn summary_body_part(summary: &str, t: &GeistTokens) -> PartSpec {
+    let t = *t;
+    let lines = wrap_body(summary, 72);
+    let height = 18.0 * lines.len() as f64 + 16.0;
+    let mut layout = taffy::Style {
+        size: taffy::Size {
+            width: taffy::Dimension::percent(1.0),
+            height: taffy::Dimension::length(height as f32),
+        },
+        padding: taffy::Rect::length(8.0),
+        flex_shrink: 0.0,
+        ..Default::default()
+    };
+    layout.size.width = taffy::Dimension::percent(1.0);
+    PartSpec::new(SUMMARY_TEXT)
+        .layout(layout)
+        .style(Style::new().base(BoxStyle::new().bg(t.surface).radius(8.0)))
+        .semantics(SemanticsNode::new(
+            SUMMARY_TEXT,
+            Role::Label,
+            summary.to_owned(),
+        ))
+        .render_slot(move |cx, rect, _| {
+            let style = TextStyle::new(12.0, GeistTokens::rgb(t.fg_muted));
+            for (index, line) in lines.iter().enumerate() {
+                cx.draw_text_left(
+                    Rect {
+                        y: rect.y + index as f64 * 18.0,
+                        height: 18.0,
+                        ..rect
+                    },
+                    line,
+                    style,
+                );
+            }
+        })
 }
 
 fn message_width(width: f64, role: &str) -> f64 {

@@ -54,6 +54,8 @@ struct RunningModel {
     endpoint: String,
     profile: String,
     device: String,
+    /// `load_config.n_ctx` of the profile that is actually running.
+    n_ctx: u32,
     warnings: Vec<String>,
 }
 
@@ -178,6 +180,14 @@ impl ServeView {
     pub fn endpoint(&self) -> Option<&str> {
         match &self.status {
             Status::Running(model) => Some(&model.endpoint),
+            _ => None,
+        }
+    }
+
+    /// The running profile's context window, for the chat meter.
+    pub fn context_window(&self) -> Option<u32> {
+        match &self.status {
+            Status::Running(model) => Some(model.n_ctx),
             _ => None,
         }
     }
@@ -570,6 +580,7 @@ impl ServeView {
                         } else {
                             publish(Update::Ready(RunningModel {
                                 endpoint: server.url(),
+                                n_ctx: server.backend.profile.load_config.n_ctx,
                                 profile: server.backend.profile.name.clone(),
                                 device: server.backend.device_label(),
                                 warnings: server.backend.warnings.clone(),

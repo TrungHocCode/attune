@@ -314,6 +314,7 @@ impl AttuneGuiApp {
         let transition_changed = sessions.model_transitioning != transitioning;
         sessions.model_transitioning = transitioning;
         let endpoint_changed = sessions.use_managed_server(self.serve.endpoint());
+        sessions.set_context_window(self.serve.context_window());
         if (transition_changed || endpoint_changed)
             && !transitioning
             && self.active_tab == Tab::Conversations
