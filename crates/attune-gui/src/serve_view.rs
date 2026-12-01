@@ -41,6 +41,7 @@ const PROFILE_ROWS: [NodeId; 3] = [NodeId(24_003), NodeId(24_004), NodeId(24_005
 const PAGE_ACTIONS: NodeId = NodeId(24_006);
 const PREVIOUS: NodeId = NodeId(24_007);
 const NEXT: NodeId = NodeId(24_008);
+const DOWNLOAD: NodeId = NodeId(24_009);
 
 pub(crate) enum Route {
     Profiles,
@@ -54,6 +55,12 @@ struct RunningModel {
     profile: String,
     device: String,
     warnings: Vec<String>,
+}
+
+struct MissingRow {
+    index: usize,
+    profile: SavedProfile,
+    size: u64,
 }
 
 enum Status {
@@ -99,12 +106,17 @@ pub(crate) struct ServeView {
     status: Status,
     job: Option<Job>,
     pending: Option<Launch>,
-    buttons: [Button; 16],
+    buttons: [Button; 17],
     stops: Vec<NodeId>,
     focused: Option<NodeId>,
     popup: Popover,
     profile_page: usize,
     details: bool,
+    /// Profiles on the current popup page whose model is not on disk, with the
+    /// source size to offer.
+    missing_rows: Vec<MissingRow>,
+    /// The full profile a popup Download action applies to.
+    pending_offer: Option<SavedProfile>,
     cpu_overrides: BTreeSet<PathBuf>,
     preferences: Option<FileStorage>,
     preference_error: Option<String>,
@@ -147,6 +159,7 @@ impl ServeView {
                 PROFILE_ROWS[0],
                 PROFILE_ROWS[1],
                 PROFILE_ROWS[2],
+                DOWNLOAD,
             ]
             .map(Button::new),
             stops: Vec::new(),
@@ -154,6 +167,8 @@ impl ServeView {
             popup: Popover::new(MODEL, MODEL_POPUP, []),
             profile_page: 0,
             details: false,
+            missing_rows: Vec::new(),
+            pending_offer: None,
             cpu_overrides,
             preferences,
             preference_error: None,
@@ -368,10 +383,7 @@ impl ServeView {
             self.status = Status::NeedsDownload {
                 profile: job.profile.clone(),
                 size,
-                message: format!(
-                    "This profile's model is not downloaded yet ({}).",
-                    gigabytes(size)
-                ),
+                message: needs_download_message(size),
             };
             let _ = job.worker.join();
         }
@@ -461,10 +473,46 @@ impl ServeView {
                 }
                 None
             }
-            Some(id) if !self.is_transitioning() => PROFILE_ROWS
-                .iter()
-                .position(|&row| row == id)
-                .map(|slot| Route::SelectProfile(self.profile_page * PROFILE_ROWS.len() + slot)),
+            Some(DOWNLOAD) if !self.is_transitioning() => {
+                let offer = self.pending_offer.take().or_else(|| {
+                    let asked = match &self.status {
+                        Status::NeedsDownload { profile, .. } => profile,
+                        _ => return None,
+                    };
+                    profile.filter(|entry| &entry.path == asked).cloned()
+                });
+                if let Some(entry) = offer
+                    && !self.choose_model(&entry, hardware, cx.event_proxy(), true)
+                {
+                    effects.push(Effect::SetFocus(STOP));
+                }
+                None
+            }
+            Some(id) if !self.is_transitioning() => {
+                let index = PROFILE_ROWS
+                    .iter()
+                    .position(|&row| row == id)
+                    .map(|slot| self.profile_page * PROFILE_ROWS.len() + slot);
+                let missing = index.and_then(|index| {
+                    self.missing_rows
+                        .iter()
+                        .find(|row| row.index == index)
+                        .map(|row| (row.profile.clone(), row.size))
+                });
+                match (index, missing) {
+                    (Some(_), Some((entry, size))) if self.job.is_none() => {
+                        self.status = Status::NeedsDownload {
+                            profile: entry.path.clone(),
+                            size,
+                            message: needs_download_message(size),
+                        };
+                        self.pending_offer = Some(entry);
+                        None
+                    }
+                    (Some(index), _) => Some(Route::SelectProfile(index)),
+                    (None, _) => None,
+                }
+            }
             _ => None,
         };
         (effects, route)
@@ -871,6 +919,7 @@ impl ServeView {
         t: &GeistTokens,
     ) {
         self.stops.clear();
+        self.missing_rows.clear();
         let browsing = !self.is_transitioning();
         let pages = profiles.len().div_ceil(PROFILE_ROWS.len()).max(1);
         self.profile_page = self.profile_page.min(pages - 1);
@@ -899,11 +948,16 @@ impl ServeView {
             status
         };
         let action = match self.status {
-            Status::Starting | Status::Downloading(_) => Some((STOP, "Cancel", 82.0)),
-            Status::Stopping if self.pending.is_some() => Some((STOP, "Cancel", 82.0)),
-            Status::Running(_) => Some((STOP, "Stop model", 106.0)),
+            Status::Starting | Status::Downloading(_) => Some((STOP, "Cancel".to_string(), 82.0)),
+            Status::Stopping if self.pending.is_some() => Some((STOP, "Cancel".to_string(), 82.0)),
+            Status::Running(_) => Some((STOP, "Stop model".to_string(), 106.0)),
+            Status::NeedsDownload { size, .. } if browsing => Some((
+                DOWNLOAD,
+                format!("Download {} and start", gigabytes(size)),
+                172.0,
+            )),
             _ if browsing && profiles.is_empty() && !reading_profiles => {
-                Some((PROFILES, "Choose profile", 116.0))
+                Some((PROFILES, "Choose profile".to_string(), 116.0))
             }
             _ => None,
         };
@@ -950,12 +1004,12 @@ impl ServeView {
                 ),
         );
 
-        for (entry, id) in shown.iter().zip(PROFILE_ROWS) {
+        for (slot, (entry, id)) in shown.iter().zip(PROFILE_ROWS).enumerate() {
             let active = self.endpoint().is_some()
                 && self.job.as_ref().is_some_and(|job| {
                     job.profile == entry.path && job.device == self.profile_device(entry)
                 });
-            self.add_model_button(tree, id, entry, active, t);
+            self.add_model_button(tree, id, first + slot, entry, active, t);
         }
         if pagination {
             tree.add_part(
@@ -992,7 +1046,7 @@ impl ServeView {
             );
         }
         if let Some((id, label, width)) = action {
-            self.add_button(tree, MODEL_POPUP, id, label, true, width, t);
+            self.add_button(tree, MODEL_POPUP, id, &label, true, width, t);
         }
         self.sync_focus(self.focused);
         tree.compute_layout(viewport);
@@ -1002,6 +1056,7 @@ impl ServeView {
         &mut self,
         tree: &mut UnstyledTree,
         id: NodeId,
+        index: usize,
         entry: &SavedProfile,
         active: bool,
         t: &GeistTokens,
@@ -1010,6 +1065,14 @@ impl ServeView {
             return;
         };
         self.stops.push(id);
+        let missing = attune_serve::missing_model_size(&entry.profile, Path::new(""));
+        if let Some(size) = missing {
+            self.missing_rows.push(MissingRow {
+                index,
+                profile: entry.clone(),
+                size,
+            });
+        }
         let file = entry
             .profile
             .model
@@ -1029,11 +1092,14 @@ impl ServeView {
         } else {
             entry.profile.device().to_ascii_uppercase()
         };
-        let subtitle = if name.eq_ignore_ascii_case(&entry.profile.name) {
+        let mut subtitle = if name.eq_ignore_ascii_case(&entry.profile.name) {
             device
         } else {
             format!("{} · {device}", entry.profile.name)
         };
+        if let Some(size) = missing {
+            subtitle.push_str(&format!(" · not downloaded ({})", gigabytes(size)));
+        }
         let label = format!("{name}, {subtitle}");
         let mut layout = t.control_layout(0.0);
         layout.size.width = taffy::Dimension::percent(1.0);
@@ -1176,6 +1242,13 @@ fn on_off(enabled: bool) -> &'static str {
 
 fn gigabytes(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
+fn needs_download_message(size: u64) -> String {
+    format!(
+        "This profile's model is not downloaded yet ({}).",
+        gigabytes(size)
+    )
 }
 
 fn download_percent(done: u64, total: u64) -> u8 {

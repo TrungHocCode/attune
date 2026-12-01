@@ -258,6 +258,36 @@ pub fn resolve_model_file(
     Ok(())
 }
 
+/// The source size to download for `profile`, when neither the profile's model
+/// path nor the pinned download destination already holds it.
+///
+/// Returns `None` when the profile has no `model.source`, when a file with the
+/// exact source size is already present, or when a path cannot be resolved.
+/// An empty `home` means [`attune_fetch::home_dir`], like
+/// [`resolve_model_file`].
+pub fn missing_model_size(profile: &Profile, home: &Path) -> Option<u64> {
+    let source = profile.model.source.as_ref()?;
+    let path = expand_model_path(&profile.model.path, home).ok()?;
+    if file_has_size(&path, source.size) {
+        return None;
+    }
+    let download_home = if home.as_os_str().is_empty() {
+        attune_fetch::home_dir().ok()?
+    } else {
+        home.to_path_buf()
+    };
+    let dest = download_destination(source, &download_home).ok()?;
+    if file_has_size(&dest, source.size) {
+        return None;
+    }
+    Some(source.size)
+}
+
+/// True when `path` exists with exactly `size` bytes.
+fn file_has_size(path: &Path, size: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == size)
+}
+
 /// Expand `model.path`, rejecting parent/absolute components inside the
 /// portable `~/.attune/` form. Absolute local paths are read-only inputs and
 /// are kept as-is.
@@ -1348,6 +1378,42 @@ mod tests {
             .expect("source");
         let dest = download_destination(&source, &home).expect("dest");
         assert_eq!(dest, home.join("models/Qwen/repo-GGUF/m.gguf"));
+    }
+
+    #[test]
+    fn a_present_model_reports_no_missing_download() {
+        let home = temp_home("missing-size-present");
+        let local = home.join("models/org/local/m.gguf");
+        std::fs::create_dir_all(local.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&local, b"12345").expect("write");
+        let mut profile = download_profile("~/.attune/models/org/local/m.gguf", Some(5));
+        assert_eq!(missing_model_size(&profile, &home), None);
+
+        // The pinned destination also counts when `model.path` points elsewhere.
+        let dest = home.join("models/Qwen/repo-GGUF/m.gguf");
+        std::fs::create_dir_all(dest.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&dest, b"12345").expect("write");
+        profile.model.path = "~/.attune/models/elsewhere/m.gguf".to_string();
+        assert_eq!(missing_model_size(&profile, &home), None);
+    }
+
+    #[test]
+    fn a_missing_or_wrong_size_model_reports_the_source_size() {
+        let home = temp_home("missing-size-missing");
+        let profile = download_profile(
+            "~/.attune/models/Qwen/repo-GGUF/m.gguf",
+            Some(2_500_000_000),
+        );
+        assert_eq!(missing_model_size(&profile, &home), Some(2_500_000_000));
+
+        let path = home.join("models/Qwen/repo-GGUF/m.gguf");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, b"too short").expect("write");
+        assert_eq!(missing_model_size(&profile, &home), Some(2_500_000_000));
+
+        let mut without_source = profile;
+        without_source.model.source = None;
+        assert_eq!(missing_model_size(&without_source, &home), None);
     }
 
     #[test]

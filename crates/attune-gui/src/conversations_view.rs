@@ -29,6 +29,8 @@ pub(crate) const EMPTY: NodeId = NodeId(818);
 const HEADER: NodeId = NodeId(819);
 const CONNECTION: NodeId = NodeId(820);
 const BLINK: TimerId = TimerId(804);
+const RECENT_ROW_BASE: u64 = 1 << 48;
+const DELETE_BASE: u64 = 1 << 49;
 const RECENT_BASE: u64 = 1 << 50;
 const MESSAGE_BASE: u64 = 1 << 51;
 const EMPTY_LABEL: &str = "Start a conversation";
@@ -71,7 +73,8 @@ pub(crate) struct ConversationsView {
     new: Button,
     newer: Button,
     older: Button,
-    recent: Vec<(usize, Button)>,
+    recent: Vec<RecentRow>,
+    pending_delete: Option<usize>,
     recent_page: usize,
     scroll: ScrollModel,
     drag: DragBehavior,
@@ -87,6 +90,12 @@ struct MessageLayout {
     height: f64,
     text_width: f64,
     top: f64,
+}
+
+struct RecentRow {
+    session: usize,
+    button: Button,
+    delete: Button,
 }
 
 impl ConversationsView {
@@ -110,6 +119,7 @@ impl ConversationsView {
             newer: Button::new(NEWER),
             older: Button::new(OLDER),
             recent: Vec::new(),
+            pending_delete: None,
             recent_page: 0,
             scroll: ScrollModel::new(TRANSCRIPT, Size::default(), Size::default()),
             drag: DragBehavior::new(),
@@ -131,7 +141,7 @@ impl ConversationsView {
     }
 
     pub fn hidden_focus(&self, id: NodeId, tree: &UnstyledTree, collapsed: bool) -> Option<NodeId> {
-        if (id.0 >= RECENT_BASE || matches!(id, NEWER | OLDER))
+        if (id.0 >= DELETE_BASE || matches!(id, NEWER | OLDER))
             && !self.sidebar_focus_stops(collapsed).any(|stop| stop == id)
         {
             Some(NEW_CHAT)
@@ -164,7 +174,7 @@ impl ConversationsView {
             .chain(
                 self.recent
                     .iter()
-                    .map(|(_, button)| button.id())
+                    .flat_map(|row| [row.button.id(), row.delete.id()])
                     .filter(move |_| !collapsed),
             )
             .chain(
@@ -199,8 +209,11 @@ impl ConversationsView {
             &mut self.older,
         ]
         .into_iter()
-        .chain(self.recent.iter_mut().map(|(_, button)| button))
-        {
+        .chain(
+            self.recent
+                .iter_mut()
+                .flat_map(|row| [&mut row.button, &mut row.delete]),
+        ) {
             let _ = button.set_focused(target == Some(button.id()));
         }
         let mut effects = if target != Some(EDITOR) {
@@ -227,11 +240,21 @@ impl ConversationsView {
     ) -> (Vec<Effect>, Option<Route>) {
         let mut effects = self.new.handle_event(event);
         if !collapsed {
-            for (_, button) in &mut self.recent {
-                effects.extend(button.handle_event(event));
+            for row in &mut self.recent {
+                effects.extend(row.button.handle_event(event));
+                effects.extend(row.delete.handle_event(event));
             }
             effects.extend(self.newer.handle_event(event));
             effects.extend(self.older.handle_event(event));
+        }
+        if matches!(
+            event,
+            InputEvent::KeyDown {
+                key: Key::Escape,
+                ..
+            }
+        ) {
+            self.pending_delete = None;
         }
 
         let mut submit = false;
@@ -261,6 +284,11 @@ impl ConversationsView {
             _ => None,
         });
         let mut route = None;
+        if let Some(id) = activated
+            && !self.recent.iter().any(|row| row.delete.id() == id)
+        {
+            self.pending_delete = None;
+        }
         match activated {
             Some(NEW_CHAT) => {
                 let old = self.sessions.active;
@@ -274,11 +302,29 @@ impl ConversationsView {
             }
             Some(NEWER) => self.recent_page = self.recent_page.saturating_sub(1),
             Some(OLDER) => self.recent_page += 1,
+            Some(id) if self.recent.iter().any(|row| row.delete.id() == id) => {
+                let session = self
+                    .recent
+                    .iter()
+                    .find(|row| row.delete.id() == id)
+                    .map(|row| row.session)
+                    .expect("checked above");
+                if self.pending_delete == Some(session) {
+                    self.pending_delete = None;
+                    let old = self.sessions.active;
+                    self.sessions.delete(session);
+                    if self.sessions.active != old {
+                        effects.extend(self.restore_draft());
+                    }
+                    effects.push(Effect::SetFocus(NEW_CHAT));
+                } else {
+                    self.pending_delete = Some(session);
+                }
+            }
             Some(id) if id.0 >= RECENT_BASE => {
-                if let Some((session, _)) = self.recent.iter().find(|(_, button)| button.id() == id)
-                {
-                    if self.sessions.active != *session {
-                        self.sessions.switch_to(*session);
+                if let Some(row) = self.recent.iter().find(|row| row.button.id() == id) {
+                    if self.sessions.active != row.session {
+                        self.sessions.switch_to(row.session);
                         effects.extend(self.restore_draft());
                     }
                     route = Some(Route::Conversation);
@@ -499,18 +545,25 @@ impl ConversationsView {
         );
         let old = std::mem::take(&mut self.recent);
         for &id in ids.iter().skip(self.recent_page * rows).take(rows) {
-            let button = old
-                .iter()
-                .find(|(shown, _)| *shown == id)
-                .map_or_else(|| Button::new(recent_id(id)), |(_, button)| button.clone());
+            let previous = old.iter().find(|row| row.session == id);
+            let button =
+                previous.map_or_else(|| Button::new(recent_id(id)), |row| row.button.clone());
+            let delete_button =
+                previous.map_or_else(|| Button::new(delete_id(id)), |row| row.delete.clone());
             let entry = &self.sessions.entries[id];
             let label = if entry.messages.is_empty() {
                 "Draft".into()
             } else {
                 entry.title()
             };
+            let title = label.clone();
+            let row_id = NodeId(RECENT_ROW_BASE + id as u64);
+            tree.add_part(Some(RECENTS), PartSpec::new(row_id).layout(flex_row(4.0)));
+            let mut chat_layout = row(28.0);
+            chat_layout.size.width = taffy::Dimension::length(0.0);
+            chat_layout.flex_grow = 1.0;
             tree.add_part(
-                Some(RECENTS),
+                Some(row_id),
                 control(
                     &button,
                     label,
@@ -518,11 +571,43 @@ impl ConversationsView {
                     false,
                     active && self.sessions.active == id,
                     false,
-                    row(28.0),
+                    chat_layout,
                     t,
                 ),
             );
-            self.recent.push((id, button));
+            let confirming = self.pending_delete == Some(id);
+            let delete_label = if confirming {
+                "Confirm delete"
+            } else {
+                "Delete"
+            };
+            let mut delete_layout = row(28.0);
+            delete_layout.size.width =
+                taffy::Dimension::length(if confirming { 96.0 } else { 58.0 });
+            let mut delete_part = control(
+                &delete_button,
+                delete_label,
+                None,
+                false,
+                false,
+                false,
+                delete_layout,
+                t,
+            );
+            delete_part.semantics = Some(
+                SemanticsNode::new(
+                    delete_button.id(),
+                    Role::Button,
+                    format!("Delete chat {title}"),
+                )
+                .with_disabled(delete_button.is_disabled()),
+            );
+            tree.add_part(Some(row_id), delete_part);
+            self.recent.push(RecentRow {
+                session: id,
+                button,
+                delete: delete_button,
+            });
         }
         if pages > 1 {
             tree.add_part(
@@ -1163,6 +1248,10 @@ impl ConversationsView {
 
 pub(crate) fn recent_id(index: usize) -> NodeId {
     NodeId(RECENT_BASE + index as u64)
+}
+
+pub(crate) fn delete_id(index: usize) -> NodeId {
+    NodeId(DELETE_BASE + index as u64)
 }
 
 fn new_editor(platform: PlatformProfile, text: String) -> TextInput {
