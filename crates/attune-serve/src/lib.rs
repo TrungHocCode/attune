@@ -143,4 +143,18 @@ impl ServeError {
     pub fn is_no_server(&self) -> bool {
         matches!(self, Self::NoServer { .. })
     }
+
+    /// Whether llama-server rejected the request because the conversation is
+    /// longer than the loaded context window.
+    pub fn is_context_overflow(&self) -> bool {
+        match self {
+            Self::Chat(message) => {
+                let message = message.to_ascii_lowercase();
+                message.contains("exceed_context_size_error")
+                    || message.contains("exceeds the available context size")
+                    || message.contains("exceeds context size")
+            }
+            _ => false,
+        }
+    }
 }

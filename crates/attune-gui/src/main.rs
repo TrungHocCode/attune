@@ -314,6 +314,7 @@ impl AttuneGuiApp {
         let transition_changed = sessions.model_transitioning != transitioning;
         sessions.model_transitioning = transitioning;
         let endpoint_changed = sessions.use_managed_server(self.serve.endpoint());
+        sessions.set_context_window(self.serve.context_window());
         if (transition_changed || endpoint_changed)
             && !transitioning
             && self.active_tab == Tab::Conversations
@@ -331,6 +332,29 @@ impl AttuneGuiApp {
             cx.apply_effects(&self.sync_focus(None));
             cx.apply_effects(&[Effect::ClearFocus]);
         }
+    }
+
+    fn apply_overlay(
+        &mut self,
+        cx: &mut RuntimeCx,
+        effects: Vec<Effect>,
+        focus: Option<Option<NodeId>>,
+    ) {
+        let mut next = focus;
+        for effect in &effects {
+            match effect {
+                Effect::SetFocus(id) => next = Some(Some(*id)),
+                Effect::ClearFocus if next.is_none() => next = Some(None),
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        if let Some(target) = next {
+            all.extend(self.sync_focus(target));
+        }
+        all.extend(effects);
+        cx.apply_effects(&all);
+        cx.request_redraw();
     }
 
     fn focus_stops(&self) -> Vec<NodeId> {
@@ -507,6 +531,7 @@ impl AttuneGuiApp {
             collapsed,
             body_height,
             self.active_tab == Tab::Conversations,
+            self.hovered,
             &self.tokens,
         );
 
@@ -779,6 +804,19 @@ impl App for AttuneGuiApp {
                 target: Some(ID_MODELS_SCROLLBAR),
             } => self.hovered = self.tree.hit_test(position),
             _ => {}
+        }
+
+        if self.conversations.dialog_is_open() {
+            let (effects, focus, _) = self.conversations.handle_dialog_event(&event);
+            self.apply_overlay(cx, effects, focus);
+            return;
+        }
+        if self.conversations.menu_is_open() {
+            let (effects, focus, consumed) = self.conversations.handle_menu_event(&event);
+            if consumed {
+                self.apply_overlay(cx, effects, focus);
+                return;
+            }
         }
 
         let vis = self.tree.on_input_event(&event);
@@ -1079,6 +1117,12 @@ impl App for AttuneGuiApp {
             },
             ..Default::default()
         };
+        let menu_anchor =
+            if self.active_tab == Tab::Conversations && self.conversations.menu_is_open() {
+                self.conversations.menu_anchor(&self.tree)
+            } else {
+                None
+            };
         self.tree.begin_frame(root, self.focused);
 
         self.tree.add_part(
@@ -1096,6 +1140,14 @@ impl App for AttuneGuiApp {
 
         self.build_sidebar(body_height);
         self.build_main_content(body_height, text_engine);
+        if self.conversations.overlay_open() {
+            self.conversations.build_overlay(
+                &mut self.tree,
+                menu_anchor,
+                self.viewport,
+                &self.tokens,
+            );
+        }
 
         if self.focused == Some(ID_MODELS_SCROLLBAR)
             && self.tree.bounds_of(ID_MODELS_SCROLLBAR).is_none()

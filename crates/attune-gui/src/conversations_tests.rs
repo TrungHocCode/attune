@@ -8,64 +8,155 @@ use uicraft::prelude::*;
 
 use super::{AttuneGuiApp, Tab, ID_NAV_HARDWARE};
 use crate::conversation_sessions::{Conversation, Sessions};
-use crate::conversations_view::{delete_id, recent_id, EDITOR, MODEL, NEW_CHAT, SEND};
+use crate::conversations_view::{
+    compact_tokens, context_level, delete_id, recent_id, ContextLevel, BANNER, BANNER_FORGET,
+    BANNER_SUMMARIZE, BANNER_TEXT, DELETE_DIALOG, DELETE_DIALOG_TITLE, DIALOG_CANCEL,
+    DIALOG_DELETE, EDITOR, MENU_DELETE, METER, MODEL, NEW_CHAT, SEND, SUMMARY_NOTE, SUMMARY_TEXT,
+};
 
-#[test]
-fn delete_chat_requires_a_second_press_and_escape_resets_it() {
-    fn conversation(text: &str) -> Conversation {
-        Conversation {
-            messages: vec![attune_serve::Message {
-                role: "user".into(),
-                content: text.into(),
-            }],
-            ..Conversation::default()
-        }
+fn conversation(text: &str) -> Conversation {
+    Conversation {
+        messages: vec![attune_serve::Message {
+            role: "user".into(),
+            content: text.into(),
+        }],
+        ..Conversation::default()
     }
+}
 
+fn chat_harness() -> TestHarness<AttuneGuiApp> {
     let mut app = AttuneGuiApp::new();
     let mut sessions = Sessions::local();
     sessions.entries = vec![conversation("First chat"), conversation("Second chat")];
     sessions.active = 0;
     app.conversations.sessions = sessions;
-    let mut harness = TestHarness::new(
+    TestHarness::new(
         app,
         Size {
             width: 760.0,
             height: 480.0,
         },
-    );
+    )
+}
+
+fn open_delete_dialog(harness: &mut TestHarness<AttuneGuiApp>) {
+    harness.click_node(delete_id(0));
+    harness.click_node(MENU_DELETE);
+}
+
+#[test]
+fn more_options_opens_the_chat_menu_and_escape_closes_it() {
+    let mut harness = chat_harness();
     let tree = harness.semantics().expect("chat sidebar");
     assert_eq!(
-        tree.find(delete_id(0)).expect("delete button").label,
-        "Delete chat First chat"
+        tree.find(delete_id(0)).expect("more button").label,
+        "More options for First chat"
     );
 
-    // One press only arms the confirmation.
     harness.click_node(delete_id(0));
-    assert_eq!(harness.app().conversations.sessions.entries.len(), 2);
-    assert_eq!(
-        harness
-            .app()
-            .conversations
-            .sessions
-            .entries
-            .iter()
-            .map(Conversation::title)
-            .collect::<Vec<_>>(),
-        vec!["First chat".to_string(), "Second chat".to_string()]
-    );
+    let tree = harness.semantics().expect("chat menu");
+    assert_eq!(tree.find(MENU_DELETE).expect("menu item").label, "Delete");
+    assert_eq!(tree.focused, Some(MENU_DELETE));
 
-    // Escape resets it, so the next press arms again instead of deleting.
     harness.press_key(Key::Escape);
-    harness.click_node(delete_id(0));
-    assert_eq!(harness.app().conversations.sessions.entries.len(), 2);
+    let tree = harness.semantics().expect("closed menu");
+    assert!(tree.find(MENU_DELETE).is_none());
+    assert_eq!(tree.focused, Some(delete_id(0)));
+}
 
-    // The second press on the same row deletes it.
-    harness.click_node(delete_id(0));
+#[test]
+fn delete_in_the_menu_opens_the_confirmation_dialog() {
+    let mut harness = chat_harness();
+    open_delete_dialog(&mut harness);
+
+    let tree = harness.semantics().expect("delete dialog");
+    assert_eq!(
+        tree.find(DELETE_DIALOG_TITLE).expect("dialog title").label,
+        "Delete chat?"
+    );
+    let body = tree
+        .nodes
+        .iter()
+        .find(|node| node.label.starts_with("This will permanently delete"))
+        .expect("dialog body");
+    assert!(body.label.contains("First chat"));
+    assert_eq!(tree.find(DELETE_DIALOG).expect("dialog").role, Role::Dialog);
+    assert!(tree.find(DELETE_DIALOG).expect("dialog").modal);
+    assert_eq!(tree.focused, Some(DIALOG_CANCEL));
+}
+
+#[test]
+fn cancel_or_escape_leaves_the_chat_intact() {
+    let mut harness = chat_harness();
+    open_delete_dialog(&mut harness);
+    harness.click_node(DIALOG_CANCEL);
+    assert_eq!(harness.app().conversations.sessions.entries.len(), 2);
+    assert!(harness
+        .semantics()
+        .expect("closed dialog")
+        .find(DELETE_DIALOG)
+        .is_none());
+
+    open_delete_dialog(&mut harness);
+    harness.press_key(Key::Escape);
+    assert_eq!(harness.app().conversations.sessions.entries.len(), 2);
+    assert!(harness
+        .semantics()
+        .expect("closed dialog")
+        .find(DELETE_DIALOG)
+        .is_none());
+}
+
+#[test]
+fn delete_in_the_dialog_removes_the_chat() {
+    let mut harness = chat_harness();
+    open_delete_dialog(&mut harness);
+    harness.click_node(DIALOG_DELETE);
+
     let sessions = &harness.app().conversations.sessions;
     assert_eq!(sessions.entries.len(), 1);
     assert_eq!(sessions.entries[0].title(), "Second chat");
     assert_eq!(sessions.active, 0);
+    assert_eq!(harness.app().focused, Some(EDITOR));
+    assert!(harness
+        .semantics()
+        .expect("closed dialog")
+        .find(DELETE_DIALOG)
+        .is_none());
+}
+
+#[test]
+fn focus_stays_trapped_in_the_delete_dialog() {
+    let mut harness = chat_harness();
+    open_delete_dialog(&mut harness);
+    assert_eq!(
+        harness.semantics().expect("dialog").focused,
+        Some(DIALOG_CANCEL)
+    );
+
+    harness.press_key(Key::Tab);
+    assert_eq!(
+        harness.semantics().expect("dialog").focused,
+        Some(DIALOG_DELETE)
+    );
+    harness.press_key(Key::Tab);
+    assert_eq!(
+        harness.semantics().expect("dialog").focused,
+        Some(DIALOG_CANCEL)
+    );
+    harness.press_key_with(
+        Key::Tab,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        harness.semantics().expect("dialog").focused,
+        Some(DIALOG_DELETE)
+    );
+    assert!(harness.app().conversations.dialog_is_open());
+    assert_eq!(harness.app().conversations.sessions.entries.len(), 2);
 }
 
 #[test]
@@ -306,6 +397,255 @@ fn conversation_stream_stops_and_reopens_with_draft_and_context() {
     assert_eq!(reopened.entries[0].messages[1].content, "Partial reply");
     assert_eq!(reopened.entries[1].draft, "Separate draft");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_composer_meter_shows_usage_and_thresholds() {
+    assert_eq!(compact_tokens(1_600), "1.6k");
+    assert_eq!(compact_tokens(2_048), "2k");
+    assert_eq!(compact_tokens(16_384), "16k");
+    assert_eq!(context_level(1_638, 2_048), ContextLevel::Normal);
+    assert_eq!(context_level(1_639, 2_048), ContextLevel::Warning);
+    assert_eq!(context_level(1_945, 2_048), ContextLevel::Warning);
+    assert_eq!(context_level(1_946, 2_048), ContextLevel::Full);
+
+    let mut app = AttuneGuiApp::new();
+    app.set_active_tab(Tab::Conversations);
+    let mut sessions = Sessions::local();
+    let mut chat = context_conversation();
+    chat.usage = vec![0, 800, 0, 1_596];
+    sessions.entries = vec![chat];
+    sessions.active = 0;
+    sessions.context_window = Some(2_048);
+    app.conversations.sessions = sessions;
+    let harness = TestHarness::new(
+        app,
+        Size {
+            width: 760.0,
+            height: 480.0,
+        },
+    );
+    let tree = harness.semantics().expect("conversation layout");
+    let meter = tree.find(METER).expect("context meter");
+    assert_eq!(meter.label, "Context 1.6 thousand of 2 thousand tokens");
+    assert!(audit_semantics_tree(&tree).is_empty(), "{:?}", tree.audit());
+}
+
+#[test]
+fn a_context_error_replaces_the_error_with_the_banner() {
+    let server = TcpListener::bind("127.0.0.1:0").expect("chat server");
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        let (mut socket, route, _) = request(&server);
+        assert_eq!(route, "/v1/chat/completions");
+        let body = r#"{"error":{"code":400,"message":"the request exceeds the available context size","type":"exceed_context_size_error"}}"#;
+        write!(
+            socket,
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+
+    let mut app = AttuneGuiApp::new();
+    app.set_active_tab(Tab::Conversations);
+    let mut sessions = Sessions::local();
+    sessions.context_window = Some(2_048);
+    sessions.use_managed_server(Some(&url));
+    sessions.model = Some(Ok(Some("test-model".into())));
+    app.conversations.sessions = sessions;
+    let mut harness = TestHarness::new(
+        app,
+        Size {
+            width: 760.0,
+            height: 480.0,
+        },
+    );
+    harness.click_node(EDITOR);
+    harness.send_ime_commit("A question that no longer fits");
+    harness.press_key(Key::Enter);
+    wait_until(&mut harness, |app| !app.conversations.sessions.is_busy());
+
+    let tree = harness.semantics().expect("conversation layout");
+    assert_eq!(tree.find(BANNER).expect("banner").role, Role::Alert);
+    assert!(tree
+        .find(BANNER_TEXT)
+        .expect("banner text")
+        .label
+        .contains("(2k tokens)"));
+    assert!(tree
+        .nodes
+        .iter()
+        .any(|node| node.label == "Re-tune this profile to get a larger window."));
+    assert_eq!(
+        tree.find(BANNER_FORGET).expect("forget button").role,
+        Role::Button
+    );
+    assert!(audit_semantics_tree(&tree).is_empty(), "{:?}", tree.audit());
+    worker.join().unwrap();
+}
+
+#[test]
+fn continue_forgetting_the_oldest_sends_only_the_tail() {
+    let server = TcpListener::bind("127.0.0.1:0").expect("chat server");
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        let (mut socket, route, body) = request(&server);
+        assert_eq!(route, "/v1/chat/completions");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["content"], "Second question");
+        assert_eq!(messages[1]["content"], "Second answer");
+        assert_eq!(messages[2]["content"], "A follow-up");
+        reply(
+            &mut socket,
+            "text/event-stream",
+            &format!("{}data: [DONE]\n\n", delta("Fine")),
+        );
+    });
+
+    let mut app = AttuneGuiApp::new();
+    app.set_active_tab(Tab::Conversations);
+    let mut sessions = Sessions::local();
+    sessions.entries = vec![context_conversation()];
+    sessions.active = 0;
+    sessions.context_window = Some(2_048);
+    sessions.use_managed_server(Some(&url));
+    sessions.model = Some(Ok(Some("test-model".into())));
+    app.conversations.sessions = sessions;
+    let mut harness = TestHarness::new(
+        app,
+        Size {
+            width: 760.0,
+            height: 480.0,
+        },
+    );
+
+    harness.click_node(BANNER_FORGET);
+    assert_eq!(
+        harness.app().conversations.sessions.current().context_start,
+        2
+    );
+    let tree = harness.semantics().expect("forgotten conversation");
+    assert!(tree.find(BANNER).is_none());
+
+    harness.click_node(EDITOR);
+    harness.send_ime_commit("A follow-up");
+    harness.press_key(Key::Enter);
+    wait_until(&mut harness, |app| !app.conversations.sessions.is_busy());
+    assert_eq!(
+        harness
+            .app()
+            .conversations
+            .sessions
+            .current()
+            .messages
+            .len(),
+        6
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn summarize_stores_the_summary_and_sends_it_as_a_system_message() {
+    let server = TcpListener::bind("127.0.0.1:0").expect("chat server");
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        let (mut summary, route, body) = request(&server);
+        assert_eq!(route, "/v1/chat/completions");
+        assert_eq!(body["stream"], false);
+        let messages = body["messages"].as_array().unwrap();
+        assert!(messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Summarize the conversation so far"));
+        reply(
+            &mut summary,
+            "application/json",
+            r#"{"choices":[{"message":{"content":"Short summary."}}]}"#,
+        );
+
+        let (mut chat, _, body) = request(&server);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(
+            messages[0]["content"],
+            "Summary of earlier conversation: Short summary."
+        );
+        assert_eq!(messages[1]["content"], "A follow-up");
+        reply(
+            &mut chat,
+            "text/event-stream",
+            &format!("{}data: [DONE]\n\n", delta("Fine")),
+        );
+    });
+
+    let mut app = AttuneGuiApp::new();
+    app.set_active_tab(Tab::Conversations);
+    let mut sessions = Sessions::local();
+    sessions.entries = vec![context_conversation()];
+    sessions.active = 0;
+    sessions.context_window = Some(2_048);
+    sessions.use_managed_server(Some(&url));
+    sessions.model = Some(Ok(Some("test-model".into())));
+    app.conversations.sessions = sessions;
+    let mut harness = TestHarness::new(
+        app,
+        Size {
+            width: 760.0,
+            height: 480.0,
+        },
+    );
+
+    harness.click_node(BANNER_SUMMARIZE);
+    wait_until(&mut harness, |app| {
+        !app.conversations.sessions.is_busy()
+            && app.conversations.sessions.current().summary == "Short summary."
+    });
+    let current = harness.app().conversations.sessions.current();
+    assert_eq!(current.context_start, current.messages.len());
+    let tree = harness.semantics().expect("summary note");
+    let note = tree.find(SUMMARY_NOTE).expect("summary note button");
+    assert_eq!(note.label, "Summary of earlier conversation");
+    harness.click_node(SUMMARY_NOTE);
+    let tree = harness.semantics().expect("expanded summary");
+    assert_eq!(
+        tree.find(SUMMARY_TEXT).expect("summary text").label,
+        "Short summary."
+    );
+
+    harness.click_node(EDITOR);
+    harness.send_ime_commit("A follow-up");
+    harness.press_key(Key::Enter);
+    wait_until(&mut harness, |app| !app.conversations.sessions.is_busy());
+    worker.join().unwrap();
+}
+
+fn context_conversation() -> Conversation {
+    let messages = [
+        ("First question", "First answer"),
+        ("Second question", "Second answer"),
+    ]
+    .into_iter()
+    .flat_map(|(user, assistant)| {
+        [
+            attune_serve::Message {
+                role: "user".into(),
+                content: user.into(),
+            },
+            attune_serve::Message {
+                role: "assistant".into(),
+                content: assistant.into(),
+            },
+        ]
+    })
+    .collect();
+    Conversation {
+        messages,
+        usage: vec![0, 1_000, 0, 2_000],
+        ..Conversation::default()
+    }
 }
 
 fn wait_until(harness: &mut TestHarness<AttuneGuiApp>, done: impl Fn(&AttuneGuiApp) -> bool) {

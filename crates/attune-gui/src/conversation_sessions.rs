@@ -19,6 +19,31 @@ pub(crate) struct Conversation {
     pub status: String,
     #[serde(default)]
     pub retry: bool,
+    /// Index of the first message the model still remembers. Earlier messages
+    /// stay on screen, dimmed, under a divider.
+    #[serde(default)]
+    pub context_start: usize,
+    /// Persisted summary of the messages before `context_start`.
+    #[serde(default)]
+    pub summary: String,
+    /// Context tokens llama-server reported after each assistant reply. A
+    /// recorded value is cumulative, so the estimate uses the difference
+    /// between neighbouring replies. `0` means no measurement.
+    #[serde(default)]
+    pub usage: Vec<u64>,
+    /// llama-server rejected the last request as too long.
+    #[serde(skip)]
+    pub context_overflow: bool,
+}
+
+const SUMMARY_PROMPT: &str = "Summarize the conversation so far in under 200 words. \
+     Keep names, numbers, decisions and open questions.";
+const SUMMARY_PREFIX: &str = "Summary of earlier conversation: ";
+const CHAR_TOKENS: u64 = 4;
+
+fn chars_tokens(text: &str) -> u64 {
+    let chars = text.chars().count() as u64;
+    chars.div_ceil(CHAR_TOKENS)
 }
 
 impl Conversation {
@@ -39,7 +64,116 @@ impl Conversation {
     }
 
     pub fn has_content(&self) -> bool {
-        !self.messages.is_empty() || !self.draft.trim().is_empty()
+        !self.messages.is_empty()
+            || !self.draft.trim().is_empty()
+            || !self.summary.trim().is_empty()
+    }
+
+    /// Keep the per-message usage list aligned with the message list.
+    pub fn sync_usage(&mut self) {
+        self.usage.resize(self.messages.len(), 0);
+        self.usage.truncate(self.messages.len());
+    }
+
+    /// Record llama-server's context size for the latest assistant reply.
+    pub fn record_usage(&mut self, context_tokens: u64) {
+        self.sync_usage();
+        if let Some(index) = self
+            .messages
+            .iter()
+            .rposition(|message| message.role == "assistant")
+            && let Some(slot) = self.usage.get_mut(index)
+        {
+            *slot = context_tokens;
+        }
+    }
+
+    /// Estimated tokens in the messages the model will receive.
+    ///
+    /// Recorded replies contribute their measured difference; everything else
+    /// falls back to characters / 4.
+    pub fn estimate_tokens(&self) -> u64 {
+        self.estimate_from(self.context_start)
+    }
+
+    fn estimate_from(&self, start: usize) -> u64 {
+        let mut total = if self.summary.trim().is_empty() {
+            0
+        } else {
+            chars_tokens(SUMMARY_PREFIX) + chars_tokens(&self.summary)
+        };
+        let start = start.min(self.messages.len());
+        let mut previous = 0;
+        for index in (0..start).rev() {
+            if self.messages[index].role == "assistant"
+                && let Some(used) = self.usage.get(index).copied().filter(|used| *used > 0)
+            {
+                previous = used;
+                break;
+            }
+        }
+        for (index, message) in self.messages.iter().enumerate().skip(start) {
+            if message.role == "assistant"
+                && let Some(used) = self.usage.get(index).copied().filter(|used| *used > 0)
+            {
+                total += used.saturating_sub(previous);
+                previous = previous.max(used);
+            } else {
+                total += chars_tokens(&message.content);
+            }
+        }
+        total
+    }
+
+    /// The history sent to the model, summary first, then the remembered tail.
+    pub fn request_history(&self) -> Vec<Message> {
+        self.request_history_before(self.messages.len())
+    }
+
+    fn request_history_before(&self, end: usize) -> Vec<Message> {
+        let mut history = Vec::new();
+        if !self.summary.trim().is_empty() {
+            history.push(Message {
+                role: "system".into(),
+                content: format!("{SUMMARY_PREFIX}{}", self.summary.trim()),
+            });
+        }
+        let start = self.context_start.min(self.messages.len());
+        let end = end.min(self.messages.len());
+        if end > start {
+            history.extend_from_slice(&self.messages[start..end]);
+        }
+        history
+    }
+
+    /// Whether the context meter should turn into the full-window banner.
+    pub fn needs_banner(&self, n_ctx: u32) -> bool {
+        let window = f64::from(n_ctx.max(1));
+        self.context_overflow || self.estimate_tokens() as f64 >= window * 0.95
+    }
+
+    /// Forget whole user/assistant pairs until the estimate fits `ratio` of the
+    /// window. Returns whether anything changed.
+    pub fn forget_oldest(&mut self, n_ctx: u32, ratio: f64) -> bool {
+        let limit = (f64::from(n_ctx.max(1)) * ratio).max(1.0) as u64;
+        let was_overflow = self.context_overflow;
+        self.context_overflow = false;
+        let mut changed = false;
+        while self.estimate_tokens() > limit {
+            let start = self.context_start.min(self.messages.len());
+            if start >= self.messages.len() {
+                break;
+            }
+            let next = self.messages[start..]
+                .iter()
+                .position(|message| message.role == "assistant")
+                .map(|offset| start + offset + 1)
+                .filter(|next| *next > start)
+                .unwrap_or(self.messages.len());
+            self.context_start = next;
+            changed = true;
+        }
+        changed || was_overflow
     }
 }
 
@@ -49,6 +183,8 @@ pub(crate) struct Sessions {
     pub model: Option<Result<Option<String>, String>>,
     pub model_transitioning: bool,
     pub storage_error: Option<String>,
+    /// Context window (`load_config.n_ctx`) of the running profile.
+    pub context_window: Option<u32>,
     managed_server: Option<String>,
     path: Option<PathBuf>,
     job: Option<ChatJob>,
@@ -95,6 +231,7 @@ impl Sessions {
             model: None,
             model_transitioning: false,
             storage_error,
+            context_window: None,
             managed_server: None,
             path,
             job: None,
@@ -161,6 +298,42 @@ impl Sessions {
         true
     }
 
+    /// Track the running profile's context window for the meter and banner.
+    pub fn set_context_window(&mut self, window: Option<u32>) {
+        self.context_window = window;
+    }
+
+    /// The window the meter measures against. Older profiles default to 2048.
+    pub fn context_window(&self) -> u32 {
+        self.context_window.unwrap_or(2048)
+    }
+
+    pub fn context_used(&self) -> u64 {
+        self.current().estimate_tokens()
+    }
+
+    /// Whether the full-window banner should replace the error line.
+    pub fn needs_context_banner(&self) -> bool {
+        self.current().needs_banner(self.context_window())
+    }
+
+    /// True for a window small enough that the banner suggests re-tuning.
+    pub fn has_old_window(&self) -> bool {
+        self.context_window() <= 2048
+    }
+
+    /// Continue the current chat by dropping whole pairs from the start.
+    pub fn forget_oldest(&mut self) -> bool {
+        let window = self.context_window();
+        let changed = self.entries[self.active].forget_oldest(window, 0.5);
+        if changed {
+            self.entries[self.active].status.clear();
+            self.dirty = true;
+            self.save();
+        }
+        changed
+    }
+
     pub fn probe(&mut self, proxy: Option<EventProxy>) {
         if self.models_rx.is_some() {
             return;
@@ -197,18 +370,21 @@ impl Sessions {
         };
         let active = self.current();
         let (prompt, history) = if retry {
-            let Some((message, history)) = active.messages.split_last() else {
+            let Some(message) = active.messages.last() else {
                 return false;
             };
             if !active.retry || message.role != "user" {
                 return false;
             }
-            (message.content.clone(), history.to_vec())
+            (
+                message.content.clone(),
+                active.request_history_before(active.messages.len() - 1),
+            )
         } else {
             if active.draft.trim().is_empty() {
                 return false;
             }
-            (active.draft.clone(), active.messages.clone())
+            (active.draft.clone(), active.request_history())
         };
         let client = client.with_history(history);
         if !matches!(self.model, Some(Ok(Some(_)))) {
@@ -218,6 +394,7 @@ impl Sessions {
         let pending = Arc::new(Mutex::new(StreamUpdate::default()));
         let worker_update = Arc::clone(&pending);
         let session = &mut self.entries[self.active];
+        session.context_overflow = false;
         if !retry {
             session.draft.clear();
             session.messages.push(Message {
@@ -225,6 +402,7 @@ impl Sessions {
                 content: prompt.clone(),
             });
         }
+        session.sync_usage();
         session.status = "Waiting for model…".into();
         session.retry = true;
         self.job = Some(ChatJob {
@@ -232,6 +410,7 @@ impl Sessions {
             cancel,
             pending,
             has_reply: false,
+            summary: false,
         });
         self.dirty = true;
         self.save();
@@ -251,6 +430,49 @@ impl Sessions {
         true
     }
 
+    /// Summarize the remembered part of the conversation in one non-streamed
+    /// request, then remember the reply as the persisted summary.
+    pub fn start_summary(&mut self, proxy: Option<EventProxy>) -> bool {
+        if self.is_busy() || self.model_transitioning {
+            return false;
+        }
+        let Some(client) = self.client() else {
+            return false;
+        };
+        let window = self.context_window();
+        let session = &mut self.entries[self.active];
+        if session.messages.is_empty() && session.summary.trim().is_empty() {
+            return false;
+        }
+        session.forget_oldest(window, 0.5);
+        let mut messages = session.request_history();
+        messages.push(Message {
+            role: "user".into(),
+            content: SUMMARY_PROMPT.into(),
+        });
+        let cancel = client.cancellation();
+        let pending = Arc::new(Mutex::new(StreamUpdate::default()));
+        let worker_update = Arc::clone(&pending);
+        session.status = "Summarizing…".into();
+        self.job = Some(ChatJob {
+            session: self.active,
+            cancel,
+            pending,
+            has_reply: false,
+            summary: true,
+        });
+        self.dirty = true;
+        self.save();
+
+        std::thread::spawn(move || {
+            let result = client.complete(&messages);
+            StreamUpdate::publish(&worker_update, proxy.as_ref(), |pending| {
+                pending.summary = Some(result);
+            });
+        });
+        true
+    }
+
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         if let Some(result) = self.models_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -264,12 +486,46 @@ impl Sessions {
         let update = job.take_update();
         let session = &mut self.entries[job.session];
         changed |= job.apply(session, &update);
-        if let Some(result) = update.done {
-            session.status = match result {
-                Ok(stats) if job.has_reply => format!("{:.1} tok/s", stats.tokens_per_s),
-                Ok(_) => "The model returned an empty reply.".into(),
-                Err(error) => chat_error(&error),
-            };
+        if let Some(result) = update.summary {
+            match result {
+                Ok(summary) => {
+                    session.summary = summary.trim().to_owned();
+                    session.context_start = session.messages.len();
+                    // A failed question stays in memory so Retry can resend it.
+                    if session.retry
+                        && session
+                            .messages
+                            .last()
+                            .is_some_and(|message| message.role == "user")
+                    {
+                        session.context_start = session.context_start.saturating_sub(1);
+                    }
+                    session.context_overflow = false;
+                    session.status = "Summary saved.".into();
+                }
+                Err(error) => session.status = chat_error(&error),
+            }
+            self.job = None;
+            self.dirty = true;
+            self.save();
+            changed = true;
+        } else if let Some(result) = update.done {
+            if let Err(error) = &result
+                && error.is_context_overflow()
+            {
+                session.context_overflow = true;
+                session.status.clear();
+            } else {
+                session.context_overflow = false;
+                session.status = match result {
+                    Ok(stats) if job.has_reply => {
+                        session.record_usage(stats.context_tokens);
+                        format!("{:.1} tok/s", stats.tokens_per_s)
+                    }
+                    Ok(_) => "The model returned an empty reply.".into(),
+                    Err(error) => chat_error(&error),
+                };
+            }
             session.retry = !job.has_reply;
             self.job = None;
             self.dirty = true;
@@ -286,8 +542,14 @@ impl Sessions {
         let update = job.take_update();
         let session = &mut self.entries[job.session];
         job.apply(session, &update);
-        session.status = "Response stopped.".into();
-        session.retry = !job.has_reply;
+        session.status = if job.summary {
+            "Summary cancelled.".into()
+        } else {
+            "Response stopped.".into()
+        };
+        if !job.summary {
+            session.retry = !job.has_reply;
+        }
         job.cancel.cancel();
         self.dirty = true;
         self.save();
@@ -352,6 +614,8 @@ struct ChatJob {
     cancel: ChatCancellation,
     pending: Arc<Mutex<StreamUpdate>>,
     has_reply: bool,
+    /// A non-streamed summary request rather than a chat reply.
+    summary: bool,
 }
 
 impl ChatJob {
@@ -388,6 +652,7 @@ struct StreamUpdate {
     text: String,
     thinking: bool,
     done: Option<Result<ChatStats, ServeError>>,
+    summary: Option<Result<String, ServeError>>,
     notified: bool,
 }
 
@@ -463,6 +728,19 @@ mod tests {
         }
     }
 
+    fn pair(user: &str, assistant: &str) -> [Message; 2] {
+        [
+            Message {
+                role: "user".into(),
+                content: user.into(),
+            },
+            Message {
+                role: "assistant".into(),
+                content: assistant.into(),
+            },
+        ]
+    }
+
     fn job(session: usize) -> ChatJob {
         let cancel = ChatClient::new("http://127.0.0.1:1", None, None).cancellation();
         ChatJob {
@@ -470,6 +748,7 @@ mod tests {
             cancel,
             pending: Arc::new(Mutex::new(StreamUpdate::default())),
             has_reply: false,
+            summary: false,
         }
     }
 
@@ -566,6 +845,81 @@ mod tests {
         let after = fs::read_to_string(&path).expect("history");
         assert!(!after.contains("first chat"), "{after}");
         assert!(after.contains("second chat"), "{after}");
+        fs::remove_dir_all(dir).expect("clean fixtures");
+    }
+
+    #[test]
+    fn forgetting_the_oldest_messages_drops_whole_pairs() {
+        let [user, assistant] = pair("First question", "First answer");
+        let [user2, assistant2] = pair("Second question", "Second answer");
+        let mut chat = Conversation {
+            messages: vec![user, assistant, user2, assistant2],
+            usage: vec![0, 1_000, 0, 2_000],
+            ..Conversation::default()
+        };
+        // 2_000 recorded tokens is close to the 2_048 window; dropping one
+        // pair leaves the measured difference of the second reply.
+        assert!(chat.needs_banner(2_048));
+        assert!(chat.forget_oldest(2_048, 0.5));
+        assert_eq!(chat.context_start, 2);
+        assert!(chat.estimate_tokens() <= 1_024);
+        assert!(!chat.needs_banner(2_048));
+        assert_eq!(chat.request_history()[0].content, "Second question");
+    }
+
+    #[test]
+    fn a_summary_is_sent_as_a_system_message_before_the_tail() {
+        let [user, assistant] = pair("First question", "First answer");
+        let [user2, assistant2] = pair("Second question", "Second answer");
+        let chat = Conversation {
+            messages: vec![user, assistant, user2, assistant2],
+            context_start: 2,
+            summary: "We chose the RTX 4050.".into(),
+            ..Conversation::default()
+        };
+        let history = chat.request_history();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].role, "system");
+        assert_eq!(
+            history[0].content,
+            "Summary of earlier conversation: We chose the RTX 4050."
+        );
+        assert_eq!(history[1].content, "Second question");
+        assert_eq!(history[2].content, "Second answer");
+    }
+
+    #[test]
+    fn history_round_trips_the_new_fields_and_old_files_still_load() {
+        let dir =
+            std::env::temp_dir().join(format!("attune-sessions-context-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("test directory");
+        let path = dir.join("conversations.json");
+        let [user, assistant] = pair("Kept question", "Kept answer");
+        let mut sessions = Sessions::open(Some(path.clone()));
+        sessions.entries = vec![Conversation {
+            messages: vec![user, assistant],
+            context_start: 1,
+            summary: "Earlier summary.".into(),
+            usage: vec![0, 1_234],
+            ..Conversation::default()
+        }];
+        sessions.active = 0;
+        sessions.dirty = true;
+        sessions.save();
+
+        let restored = Sessions::open(Some(path.clone()));
+        assert_eq!(restored.entries[0].context_start, 1);
+        assert_eq!(restored.entries[0].summary, "Earlier summary.");
+        assert_eq!(restored.entries[0].usage, vec![0, 1_234]);
+
+        let old =
+            r#"[{"messages":[{"role":"user","content":"Old chat"}],"draft":"","retry":false}]"#;
+        fs::write(&path, old).expect("old history");
+        let restored = Sessions::open(Some(path));
+        assert_eq!(restored.entries[0].messages[0].content, "Old chat");
+        assert_eq!(restored.entries[0].context_start, 0);
+        assert!(restored.entries[0].summary.is_empty());
+        assert!(restored.entries[0].usage.is_empty());
         fs::remove_dir_all(dir).expect("clean fixtures");
     }
 }

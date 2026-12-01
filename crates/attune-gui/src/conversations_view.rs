@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use uicraft::behaviors::DragBehavior;
+use uicraft::behaviors::{
+    compute_popup_position, DragBehavior, PopupAlign, PopupOptions, PopupSide,
+};
 use uicraft::prelude::*;
 
 use crate::conversation_sessions::Sessions;
@@ -28,14 +30,37 @@ const OLDER: NodeId = NodeId(817);
 pub(crate) const EMPTY: NodeId = NodeId(818);
 const HEADER: NodeId = NodeId(819);
 const CONNECTION: NodeId = NodeId(820);
+pub(crate) const METER: NodeId = NodeId(821);
+pub(crate) const SUMMARY_NOTE: NodeId = NodeId(822);
+pub(crate) const SUMMARY_TEXT: NodeId = NodeId(823);
+pub(crate) const BANNER: NodeId = NodeId(824);
+pub(crate) const BANNER_TEXT: NodeId = NodeId(825);
+const BANNER_HINT: NodeId = NodeId(826);
+const BANNER_ACTIONS: NodeId = NodeId(827);
+pub(crate) const BANNER_NEW: NodeId = NodeId(828);
+pub(crate) const BANNER_FORGET: NodeId = NodeId(829);
+pub(crate) const BANNER_SUMMARIZE: NodeId = NodeId(830);
+pub(crate) const CHAT_MENU: NodeId = NodeId(900);
+pub(crate) const MENU_DELETE: NodeId = NodeId(901);
+const CHAT_DIALOG_ROOT: NodeId = NodeId(910);
+const DIALOG_BACKDROP: NodeId = NodeId(911);
+pub(crate) const DELETE_DIALOG: NodeId = NodeId(912);
+pub(crate) const DELETE_DIALOG_TITLE: NodeId = NodeId(913);
+const DELETE_DIALOG_BODY: NodeId = NodeId(914);
+pub(crate) const DIALOG_CANCEL: NodeId = NodeId(915);
+pub(crate) const DIALOG_DELETE: NodeId = NodeId(916);
+const DIALOG_ACTIONS: NodeId = NodeId(917);
 const BLINK: TimerId = TimerId(804);
 const RECENT_ROW_BASE: u64 = 1 << 48;
 const DELETE_BASE: u64 = 1 << 49;
 const RECENT_BASE: u64 = 1 << 50;
 const MESSAGE_BASE: u64 = 1 << 51;
+const DIVIDER_BASE: u64 = 1 << 52;
 const EMPTY_LABEL: &str = "Start a conversation";
 const PLACEHOLDER: &str = "Message your local model";
+const DIVIDER_LABEL: &str = "Earlier messages are outside the model's memory";
 const MESSAGE_GAP: f64 = 22.0;
+const DIVIDER_HEIGHT: f64 = 34.0;
 const MESSAGE_PADDING: f64 = 14.0;
 const LABEL_HEIGHT: f64 = 20.0;
 const CONTROL_PADDING: f32 = 8.0;
@@ -73,8 +98,17 @@ pub(crate) struct ConversationsView {
     new: Button,
     newer: Button,
     older: Button,
+    summary_note: Button,
+    summary_expanded: bool,
+    banner_new: Button,
+    banner_forget: Button,
+    banner_summarize: Button,
     recent: Vec<RecentRow>,
-    pending_delete: Option<usize>,
+    menu: Option<usize>,
+    dialog: Option<DeleteDialog>,
+    menu_delete: Button,
+    dialog_cancel: Button,
+    dialog_delete: Button,
     recent_page: usize,
     scroll: ScrollModel,
     drag: DragBehavior,
@@ -95,7 +129,13 @@ struct MessageLayout {
 struct RecentRow {
     session: usize,
     button: Button,
-    delete: Button,
+    more: Button,
+}
+
+#[derive(Clone)]
+struct DeleteDialog {
+    session: usize,
+    title: String,
 }
 
 impl ConversationsView {
@@ -118,8 +158,17 @@ impl ConversationsView {
             new: Button::new(NEW_CHAT),
             newer: Button::new(NEWER),
             older: Button::new(OLDER),
+            summary_note: Button::new(SUMMARY_NOTE),
+            summary_expanded: false,
+            banner_new: Button::new(BANNER_NEW),
+            banner_forget: Button::new(BANNER_FORGET),
+            banner_summarize: Button::new(BANNER_SUMMARIZE),
             recent: Vec::new(),
-            pending_delete: None,
+            menu: None,
+            dialog: None,
+            menu_delete: Button::new(MENU_DELETE),
+            dialog_cancel: Button::new(DIALOG_CANCEL),
+            dialog_delete: Button::new(DIALOG_DELETE),
             recent_page: 0,
             scroll: ScrollModel::new(TRANSCRIPT, Size::default(), Size::default()),
             drag: DragBehavior::new(),
@@ -136,12 +185,30 @@ impl ConversationsView {
     }
 
     pub fn owns_panel_focus(&self) -> bool {
-        self.focused
-            .is_some_and(|id| [EDITOR, SEND, MODEL, LATEST, TRANSCRIPT, SCROLLBAR].contains(&id))
+        self.focused.is_some_and(|id| {
+            [
+                EDITOR,
+                SEND,
+                MODEL,
+                LATEST,
+                TRANSCRIPT,
+                SCROLLBAR,
+                SUMMARY_NOTE,
+                BANNER_NEW,
+                BANNER_FORGET,
+                BANNER_SUMMARIZE,
+            ]
+            .contains(&id)
+        })
     }
 
     pub fn hidden_focus(&self, id: NodeId, tree: &UnstyledTree, collapsed: bool) -> Option<NodeId> {
-        if (id.0 >= DELETE_BASE || matches!(id, NEWER | OLDER))
+        if (matches!(id, BANNER_NEW | BANNER_FORGET | BANNER_SUMMARIZE)
+            && !self.sessions.needs_context_banner())
+            || (id == SUMMARY_NOTE && self.sessions.current().summary.trim().is_empty())
+        {
+            Some(EDITOR)
+        } else if (id.0 >= DELETE_BASE || matches!(id, NEWER | OLDER))
             && !self.sidebar_focus_stops(collapsed).any(|stop| stop == id)
         {
             Some(NEW_CHAT)
@@ -174,7 +241,7 @@ impl ConversationsView {
             .chain(
                 self.recent
                     .iter()
-                    .flat_map(|row| [row.button.id(), row.delete.id()])
+                    .flat_map(|row| [row.button.id(), row.more.id()])
                     .filter(move |_| !collapsed),
             )
             .chain(
@@ -186,10 +253,19 @@ impl ConversationsView {
     }
 
     pub fn panel_focus_stops(&self, tree: &UnstyledTree) -> impl Iterator<Item = NodeId> {
+        let banner = self.sessions.needs_context_banner();
+        let summary = !self.sessions.current().summary.trim().is_empty();
         [
             (TRANSCRIPT, !self.messages.is_empty()),
             (SCROLLBAR, self.thumb_rect().is_some()),
             (LATEST, tree.bounds_of(LATEST).is_some()),
+            (SUMMARY_NOTE, summary),
+            (BANNER_NEW, banner),
+            (BANNER_FORGET, banner),
+            (
+                BANNER_SUMMARIZE,
+                banner && !self.banner_summarize.is_disabled(),
+            ),
             (EDITOR, true),
             (MODEL, true),
             (SEND, !self.send.is_disabled()),
@@ -207,12 +283,19 @@ impl ConversationsView {
             &mut self.new,
             &mut self.newer,
             &mut self.older,
+            &mut self.summary_note,
+            &mut self.banner_new,
+            &mut self.banner_forget,
+            &mut self.banner_summarize,
+            &mut self.menu_delete,
+            &mut self.dialog_cancel,
+            &mut self.dialog_delete,
         ]
         .into_iter()
         .chain(
             self.recent
                 .iter_mut()
-                .flat_map(|row| [&mut row.button, &mut row.delete]),
+                .flat_map(|row| [&mut row.button, &mut row.more]),
         ) {
             let _ = button.set_focused(target == Some(button.id()));
         }
@@ -228,7 +311,300 @@ impl ConversationsView {
 
     pub fn leave(&mut self) -> Vec<Effect> {
         self.sessions.save();
+        self.menu = None;
+        self.dialog = None;
         self.drag.cancel()
+    }
+
+    pub fn menu_is_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    pub fn dialog_is_open(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    pub fn overlay_open(&self) -> bool {
+        self.menu.is_some() || self.dialog.is_some()
+    }
+
+    pub fn handle_menu_event(
+        &mut self,
+        event: &InputEvent,
+    ) -> (Vec<Effect>, Option<Option<NodeId>>, bool) {
+        let Some(session) = self.menu else {
+            return (Vec::new(), None, false);
+        };
+        let trigger = delete_id(session);
+        match event {
+            InputEvent::KeyDown {
+                key: Key::Escape, ..
+            }
+            | InputEvent::KeyDown { key: Key::Tab, .. } => {
+                self.menu = None;
+                (vec![Effect::RequestRedraw], Some(Some(trigger)), true)
+            }
+            InputEvent::PointerDown {
+                button: PointerButton::Primary,
+                target,
+                ..
+            } => {
+                if matches!(*target, Some(MENU_DELETE | CHAT_MENU)) {
+                    let mut effects = self.menu_delete.handle_event(event);
+                    effects.push(Effect::RequestRedraw);
+                    (effects, None, true)
+                } else {
+                    self.menu = None;
+                    (vec![Effect::RequestRedraw], Some(Some(trigger)), true)
+                }
+            }
+            InputEvent::PointerUp {
+                button: PointerButton::Primary,
+                target,
+                ..
+            } => {
+                let mut effects = self.menu_delete.handle_event(event);
+                if *target == Some(MENU_DELETE) {
+                    let title = self.chat_title(session);
+                    self.menu = None;
+                    self.dialog = Some(DeleteDialog { session, title });
+                    effects.push(Effect::SetFocus(DIALOG_CANCEL));
+                    return (effects, Some(Some(DIALOG_CANCEL)), true);
+                }
+                effects.push(Effect::RequestRedraw);
+                (effects, None, true)
+            }
+            InputEvent::KeyDown {
+                key: Key::Enter | Key::Space,
+                ..
+            }
+            | InputEvent::KeyUp {
+                key: Key::Enter | Key::Space,
+                ..
+            } => {
+                let mut effects = self.menu_delete.handle_event(event);
+                if effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Activated(MENU_DELETE)))
+                {
+                    let title = self.chat_title(session);
+                    self.menu = None;
+                    self.dialog = Some(DeleteDialog { session, title });
+                    effects.push(Effect::SetFocus(DIALOG_CANCEL));
+                    return (effects, Some(Some(DIALOG_CANCEL)), true);
+                }
+                effects.push(Effect::RequestRedraw);
+                (effects, None, true)
+            }
+            InputEvent::SemanticAction {
+                target: MENU_DELETE,
+                action: SemanticAction::Click,
+            } => {
+                let title = self.chat_title(session);
+                self.menu = None;
+                self.dialog = Some(DeleteDialog { session, title });
+                (
+                    vec![Effect::SetFocus(DIALOG_CANCEL), Effect::RequestRedraw],
+                    Some(Some(DIALOG_CANCEL)),
+                    true,
+                )
+            }
+            InputEvent::WindowFocused(false) => {
+                self.menu = None;
+                (vec![Effect::RequestRedraw], Some(Some(trigger)), true)
+            }
+            _ => (Vec::new(), None, false),
+        }
+    }
+
+    pub fn handle_dialog_event(
+        &mut self,
+        event: &InputEvent,
+    ) -> (Vec<Effect>, Option<Option<NodeId>>, bool) {
+        let Some(dialog) = self.dialog.clone() else {
+            return (Vec::new(), None, false);
+        };
+        match event {
+            InputEvent::KeyDown {
+                key: Key::Escape, ..
+            } => (self.cancel_dialog(&dialog), None, true),
+            InputEvent::KeyDown { key: Key::Tab, .. } => {
+                let next = if self.focused == Some(DIALOG_CANCEL) {
+                    DIALOG_DELETE
+                } else {
+                    DIALOG_CANCEL
+                };
+                (
+                    vec![Effect::SetFocus(next), Effect::RequestRedraw],
+                    Some(Some(next)),
+                    true,
+                )
+            }
+            InputEvent::PointerDown {
+                button: PointerButton::Primary,
+                target,
+                ..
+            } => {
+                let inside = matches!(
+                    *target,
+                    Some(
+                        DIALOG_CANCEL
+                            | DIALOG_DELETE
+                            | DELETE_DIALOG
+                            | DELETE_DIALOG_TITLE
+                            | DELETE_DIALOG_BODY
+                    )
+                );
+                if !inside {
+                    return (self.cancel_dialog(&dialog), None, true);
+                }
+                let mut effects = self.dialog_cancel.handle_event(event);
+                effects.extend(self.dialog_delete.handle_event(event));
+                effects.push(Effect::RequestRedraw);
+                (effects, None, true)
+            }
+            InputEvent::PointerUp {
+                button: PointerButton::Primary,
+                target,
+                ..
+            } => {
+                let mut effects = self.dialog_cancel.handle_event(event);
+                effects.extend(self.dialog_delete.handle_event(event));
+                if *target == Some(DIALOG_CANCEL)
+                    || effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::Activated(DIALOG_CANCEL)))
+                {
+                    return (self.cancel_dialog(&dialog), None, true);
+                }
+                if *target == Some(DIALOG_DELETE)
+                    || effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::Activated(DIALOG_DELETE)))
+                {
+                    return (self.delete_dialog(dialog.session), None, true);
+                }
+                effects.push(Effect::RequestRedraw);
+                (effects, None, true)
+            }
+            InputEvent::KeyDown {
+                key: Key::Enter | Key::Space,
+                ..
+            }
+            | InputEvent::KeyUp {
+                key: Key::Enter | Key::Space,
+                ..
+            } => {
+                let mut effects = self.dialog_cancel.handle_event(event);
+                effects.extend(self.dialog_delete.handle_event(event));
+                if effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Activated(DIALOG_DELETE)))
+                    || (self.focused == Some(DIALOG_DELETE)
+                        && effects
+                            .iter()
+                            .any(|effect| matches!(effect, Effect::Activated(_))))
+                {
+                    return (self.delete_dialog(dialog.session), None, true);
+                }
+                if effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Activated(DIALOG_CANCEL)))
+                {
+                    return (self.cancel_dialog(&dialog), None, true);
+                }
+                effects.push(Effect::RequestRedraw);
+                (effects, None, true)
+            }
+            InputEvent::SemanticAction {
+                target: DIALOG_CANCEL,
+                action: SemanticAction::Click,
+            } => (self.cancel_dialog(&dialog), None, true),
+            InputEvent::SemanticAction {
+                target: DIALOG_DELETE,
+                action: SemanticAction::Click,
+            } => (self.delete_dialog(dialog.session), None, true),
+            _ => {
+                let mut effects = self.dialog_cancel.handle_event(event);
+                effects.extend(self.dialog_delete.handle_event(event));
+                (effects, None, true)
+            }
+        }
+    }
+
+    fn chat_title(&self, session: usize) -> String {
+        self.sessions
+            .entries
+            .get(session)
+            .map(|entry| {
+                if entry.messages.is_empty() {
+                    "Draft".into()
+                } else {
+                    entry.title()
+                }
+            })
+            .unwrap_or_else(|| "this chat".into())
+    }
+
+    fn dialog_return_focus(&self, session: usize) -> NodeId {
+        if self
+            .sessions
+            .entries
+            .get(session)
+            .is_some_and(|entry| entry.has_content())
+        {
+            delete_id(session)
+        } else {
+            NEW_CHAT
+        }
+    }
+
+    fn cancel_dialog(&mut self, dialog: &DeleteDialog) -> Vec<Effect> {
+        self.dialog = None;
+        let focus = self.dialog_return_focus(dialog.session);
+        vec![Effect::SetFocus(focus), Effect::RequestRedraw]
+    }
+
+    fn delete_dialog(&mut self, session: usize) -> Vec<Effect> {
+        self.dialog = None;
+        let old = self.sessions.active;
+        self.sessions.delete(session);
+        let mut effects = Vec::new();
+        if self.sessions.active != old {
+            effects.extend(self.restore_draft());
+        }
+        effects.push(Effect::SetFocus(EDITOR));
+        effects.push(Effect::RequestRedraw);
+        effects
+    }
+
+    pub fn menu_anchor(&self, tree: &UnstyledTree) -> Option<Rect> {
+        self.menu
+            .and_then(|session| tree.bounds_of(delete_id(session)))
+    }
+
+    pub fn build_overlay(
+        &mut self,
+        tree: &mut UnstyledTree,
+        menu_anchor: Option<Rect>,
+        viewport: Size,
+        t: &GeistTokens,
+    ) {
+        if let Some(session) = self.menu {
+            let Some(anchor) = menu_anchor.or_else(|| tree.bounds_of(delete_id(session))) else {
+                return;
+            };
+            build_chat_menu(tree, &self.menu_delete, anchor, viewport, t);
+        } else if let Some(dialog) = &self.dialog {
+            build_delete_dialog(
+                tree,
+                &self.dialog_cancel,
+                &self.dialog_delete,
+                &dialog.title,
+                viewport,
+                t,
+            );
+        }
     }
 
     pub fn handle(
@@ -242,7 +618,7 @@ impl ConversationsView {
         if !collapsed {
             for row in &mut self.recent {
                 effects.extend(row.button.handle_event(event));
-                effects.extend(row.delete.handle_event(event));
+                effects.extend(row.more.handle_event(event));
             }
             effects.extend(self.newer.handle_event(event));
             effects.extend(self.older.handle_event(event));
@@ -254,7 +630,7 @@ impl ConversationsView {
                 ..
             }
         ) {
-            self.pending_delete = None;
+            self.menu = None;
         }
 
         let mut submit = false;
@@ -271,6 +647,10 @@ impl ConversationsView {
             effects.extend(edit);
             effects.extend(self.send.handle_event(event));
             effects.extend(self.model.handle_event(event));
+            effects.extend(self.summary_note.handle_event(event));
+            effects.extend(self.banner_new.handle_event(event));
+            effects.extend(self.banner_forget.handle_event(event));
+            effects.extend(self.banner_summarize.handle_event(event));
             if !self.following || self.latest.is_focused() {
                 effects.extend(self.latest.handle_event(event));
             }
@@ -284,42 +664,53 @@ impl ConversationsView {
             _ => None,
         });
         let mut route = None;
-        if let Some(id) = activated
-            && !self.recent.iter().any(|row| row.delete.id() == id)
-        {
-            self.pending_delete = None;
-        }
         match activated {
-            Some(NEW_CHAT) => {
+            Some(NEW_CHAT | BANNER_NEW) => {
                 let old = self.sessions.active;
                 self.sessions.new_chat();
                 self.recent_page = 0;
                 if old != self.sessions.active {
                     effects.extend(self.restore_draft());
                 }
+                self.summary_expanded = false;
                 effects.push(Effect::SetFocus(EDITOR));
                 route = Some(Route::Conversation);
             }
+            Some(SUMMARY_NOTE) => {
+                self.summary_expanded = !self.summary_expanded;
+                effects.push(Effect::RequestRedraw);
+            }
+            Some(BANNER_FORGET) => {
+                if self.sessions.forget_oldest() {
+                    let retry =
+                        self.sessions.current().retry && self.editor.text().trim().is_empty();
+                    if retry {
+                        self.sessions.start(true, cx.event_proxy());
+                    }
+                    self.following = true;
+                }
+                effects.push(Effect::SetFocus(EDITOR));
+                effects.push(Effect::RequestRedraw);
+            }
+            Some(BANNER_SUMMARIZE) => {
+                if self.sessions.start_summary(cx.event_proxy()) {
+                    self.following = true;
+                }
+                effects.push(Effect::RequestRedraw);
+            }
             Some(NEWER) => self.recent_page = self.recent_page.saturating_sub(1),
             Some(OLDER) => self.recent_page += 1,
-            Some(id) if self.recent.iter().any(|row| row.delete.id() == id) => {
+            Some(id) if self.recent.iter().any(|row| row.more.id() == id) => {
                 let session = self
                     .recent
                     .iter()
-                    .find(|row| row.delete.id() == id)
+                    .find(|row| row.more.id() == id)
                     .map(|row| row.session)
                     .expect("checked above");
-                if self.pending_delete == Some(session) {
-                    self.pending_delete = None;
-                    let old = self.sessions.active;
-                    self.sessions.delete(session);
-                    if self.sessions.active != old {
-                        effects.extend(self.restore_draft());
-                    }
-                    effects.push(Effect::SetFocus(NEW_CHAT));
-                } else {
-                    self.pending_delete = Some(session);
-                }
+                self.dialog = None;
+                self.menu = Some(session);
+                effects.push(Effect::SetFocus(MENU_DELETE));
+                effects.push(Effect::RequestRedraw);
             }
             Some(id) if id.0 >= RECENT_BASE => {
                 if let Some(row) = self.recent.iter().find(|row| row.button.id() == id) {
@@ -490,6 +881,7 @@ impl ConversationsView {
         effects
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn build_sidebar(
         &mut self,
         tree: &mut UnstyledTree,
@@ -497,6 +889,7 @@ impl ConversationsView {
         collapsed: bool,
         height: f32,
         active: bool,
+        hovered: Option<NodeId>,
         t: &GeistTokens,
     ) {
         tree.add_part(
@@ -548,8 +941,8 @@ impl ConversationsView {
             let previous = old.iter().find(|row| row.session == id);
             let button =
                 previous.map_or_else(|| Button::new(recent_id(id)), |row| row.button.clone());
-            let delete_button =
-                previous.map_or_else(|| Button::new(delete_id(id)), |row| row.delete.clone());
+            let more_button =
+                previous.map_or_else(|| Button::new(delete_id(id)), |row| row.more.clone());
             let entry = &self.sessions.entries[id];
             let label = if entry.messages.is_empty() {
                 "Draft".into()
@@ -575,38 +968,19 @@ impl ConversationsView {
                     t,
                 ),
             );
-            let confirming = self.pending_delete == Some(id);
-            let delete_label = if confirming {
-                "Confirm delete"
-            } else {
-                "Delete"
-            };
-            let mut delete_layout = row(28.0);
-            delete_layout.size.width =
-                taffy::Dimension::length(if confirming { 96.0 } else { 58.0 });
-            let mut delete_part = control(
-                &delete_button,
-                delete_label,
-                None,
-                false,
-                false,
-                false,
-                delete_layout,
-                t,
+            let menu_open = self.menu == Some(id);
+            let highlighted = menu_open
+                || (active && self.sessions.active == id)
+                || hovered == Some(more_button.id())
+                || self.focused == Some(more_button.id());
+            tree.add_part(
+                Some(row_id),
+                more_button_part(&more_button, &title, menu_open, highlighted, t),
             );
-            delete_part.semantics = Some(
-                SemanticsNode::new(
-                    delete_button.id(),
-                    Role::Button,
-                    format!("Delete chat {title}"),
-                )
-                .with_disabled(delete_button.is_disabled()),
-            );
-            tree.add_part(Some(row_id), delete_part);
             self.recent.push(RecentRow {
                 session: id,
                 button,
-                delete: delete_button,
+                more: more_button,
             });
         }
         if pages > 1 {
@@ -691,6 +1065,40 @@ impl ConversationsView {
             ),
         );
 
+        if !current.summary.trim().is_empty() {
+            let summary = current.summary.trim().to_owned();
+            let mut note_layout = row(28.0);
+            note_layout.size.width = taffy::Dimension::length(260.0);
+            note_layout.flex_shrink = 0.0;
+            let label = if self.summary_expanded {
+                "Hide summary"
+            } else {
+                "Summary of earlier conversation"
+            };
+            let mut part = control(
+                &self.summary_note,
+                label,
+                None,
+                false,
+                false,
+                false,
+                note_layout,
+                t,
+            );
+            let mut semantics = self
+                .summary_note
+                .semantics_node(label, Rect::default())
+                .with_expanded(self.summary_expanded);
+            if self.summary_expanded {
+                semantics = semantics.with_controls([SUMMARY_TEXT]);
+            }
+            part.semantics = Some(semantics);
+            tree.add_part(Some(PANEL), part);
+            if self.summary_expanded {
+                tree.add_part(Some(PANEL), summary_body_part(&summary, t));
+            }
+        }
+
         let mut layout = row(0.0);
         layout.size.height = taffy::Dimension::auto();
         layout.flex_grow = 1.0;
@@ -764,6 +1172,10 @@ impl ConversationsView {
                         .with_live(LiveRegion::Polite),
                 ),
             );
+        }
+
+        if self.sessions.needs_context_banner() {
+            self.build_banner(tree, t);
         }
 
         let mut layout = flex_col(8.0);
@@ -852,8 +1264,37 @@ impl ConversationsView {
         }
         model_part.semantics = Some(semantics);
         tree.add_part(Some(TOOLS), model_part);
+        if self.sessions.context_window.is_some() {
+            let used = self.sessions.context_used();
+            let window = u64::from(self.sessions.context_window());
+            let color = match context_level(used, window) {
+                ContextLevel::Normal => t.fg_muted,
+                ContextLevel::Warning => t.warning,
+                ContextLevel::Full => t.danger,
+            };
+            let text = format!(
+                "{} / {} tokens",
+                compact_tokens(used),
+                compact_tokens(window)
+            );
+            let accessible = format!(
+                "Context {} of {} tokens",
+                thousands(used),
+                thousands(window)
+            );
+            let mut meter_layout = row(32.0);
+            meter_layout.size.width = taffy::Dimension::length(116.0);
+            meter_layout.flex_shrink = 0.0;
+            tree.add_part(
+                Some(TOOLS),
+                caption(METER, text, meter_layout, color, 12.0, 500).semantics(
+                    SemanticsNode::new(METER, Role::Status, accessible)
+                        .with_live(LiveRegion::Polite),
+                ),
+            );
+        }
         let generating = self.sessions.is_generating_here();
-        let can_retry = current.retry && self.editor.text().trim().is_empty();
+        let can_retry = self.sessions.current().retry && self.editor.text().trim().is_empty();
         let was_disabled = self.send.is_disabled();
         let _ = self.send.set_disabled(
             !generating
@@ -878,6 +1319,72 @@ impl ConversationsView {
             Some(TOOLS),
             control(&self.send, action, None, false, false, true, send_layout, t),
         );
+    }
+
+    fn build_banner(&mut self, tree: &mut UnstyledTree, t: &GeistTokens) {
+        let window = self.sessions.context_window();
+        let text = format!(
+            "This chat is longer than the model can remember ({} tokens).",
+            compact_tokens(u64::from(window))
+        );
+        let mut layout = flex_col(6.0);
+        layout.padding = taffy::Rect::length(10.0);
+        layout.size.width = taffy::Dimension::percent(1.0);
+        layout.flex_shrink = 0.0;
+        tree.add_part(
+            Some(PANEL),
+            PartSpec::new(BANNER)
+                .layout(layout)
+                .style(
+                    Style::new().base(
+                        BoxStyle::new()
+                            .bg(t.surface_elevated)
+                            .radius(10.0)
+                            .border(1.0, t.warning),
+                    ),
+                )
+                .semantics(SemanticsNode::new(BANNER, Role::Alert, "Context full")),
+        );
+        tree.add_part(
+            Some(BANNER),
+            caption(BANNER_TEXT, text.clone(), row(20.0), t.fg, 13.0, 600).semantics(
+                SemanticsNode::new(BANNER_TEXT, Role::Status, text).with_live(LiveRegion::Polite),
+            ),
+        );
+        if self.sessions.has_old_window() {
+            let hint = "Re-tune this profile to get a larger window.";
+            tree.add_part(
+                Some(BANNER),
+                caption(BANNER_HINT, hint, row(18.0), t.fg_muted, 12.0, 400).semantics(
+                    SemanticsNode::new(BANNER_HINT, Role::Status, hint)
+                        .with_live(LiveRegion::Polite),
+                ),
+            );
+        }
+        tree.add_part(
+            Some(BANNER),
+            PartSpec::new(BANNER_ACTIONS)
+                .layout(flex_row(8.0))
+                .semantics(SemanticsNode::new(
+                    BANNER_ACTIONS,
+                    Role::Group,
+                    "Continue the chat",
+                )),
+        );
+        let summarize_ready = self.sessions.has_server() && !self.sessions.is_busy();
+        let _ = self.banner_summarize.set_disabled(!summarize_ready);
+        for (button, label, width) in [
+            (&self.banner_new, "New chat", 88.0),
+            (&self.banner_forget, "Continue, forget oldest", 168.0),
+            (&self.banner_summarize, "Summarize and continue", 168.0),
+        ] {
+            let mut layout = row(30.0);
+            layout.size.width = taffy::Dimension::length(width);
+            tree.add_part(
+                Some(BANNER_ACTIONS),
+                control(button, label, None, false, false, false, layout, t),
+            );
+        }
     }
 
     pub fn layout(
@@ -905,9 +1412,13 @@ impl ConversationsView {
             self.messages.clear();
         }
         let entries = &self.sessions.current().messages;
+        let context_start = self.sessions.current().context_start;
         let mut top = 12.0;
         self.messages.truncate(entries.len());
         for (index, message) in entries.iter().enumerate() {
+            if context_start > 0 && index == context_start {
+                top += DIVIDER_HEIGHT;
+            }
             let text_width = message_width(width, &message.role);
             let style = body_style(t);
             let bytes = message.content.len();
@@ -1095,15 +1606,51 @@ impl ConversationsView {
             );
         }
         let messages = &self.sessions.current().messages;
+        let context_start = self.sessions.current().context_start;
         for (index, layout, rect) in self.visible_messages() {
             let message = &messages[index];
+            let dimmed = index < context_start;
+            if context_start > 0 && index == context_start {
+                let divider = Rect {
+                    x: rect.x,
+                    y: rect.y - DIVIDER_HEIGHT,
+                    width: rect.width,
+                    height: DIVIDER_HEIGHT,
+                };
+                cx.draw_text_centered(
+                    Rect {
+                        y: divider.y + 4.0,
+                        height: 18.0,
+                        ..divider
+                    },
+                    DIVIDER_LABEL,
+                    TextStyle::new(11.0, GeistTokens::rgb(t.fg_muted)),
+                );
+                cx.fill_rounded_rect(
+                    Rect {
+                        y: divider.y + divider.height - 6.0,
+                        height: 1.0,
+                        ..divider
+                    },
+                    0.0,
+                    t.border,
+                );
+            }
             let user = message.role == "user";
             let mut rect = rect;
             if user {
                 let width = layout.text_width + MESSAGE_PADDING * 2.0;
                 rect.x += rect.width - width;
                 rect.width = width;
-                cx.fill_rounded_rect(rect, 12.0, t.surface_elevated);
+                cx.fill_rounded_rect(
+                    rect,
+                    12.0,
+                    if dimmed {
+                        t.surface
+                    } else {
+                        t.surface_elevated
+                    },
+                );
                 rect = inset(rect, MESSAGE_PADDING, MESSAGE_PADDING);
             }
             let sender = if user { "You" } else { "Assistant" };
@@ -1113,7 +1660,11 @@ impl ConversationsView {
                     ..rect
                 },
                 sender,
-                TextStyle::new(12.0, GeistTokens::rgb(t.fg_muted)).weight(600),
+                TextStyle::new(
+                    12.0,
+                    GeistTokens::rgb(if dimmed { t.fg_disabled } else { t.fg_muted }),
+                )
+                .weight(600),
             );
             cx.draw_text_left(
                 Rect {
@@ -1122,7 +1673,11 @@ impl ConversationsView {
                     ..rect
                 },
                 &message.content,
-                body_style(t),
+                if dimmed {
+                    TextStyle::new(14.0, GeistTokens::rgb(t.fg_muted)).line_height(1.5)
+                } else {
+                    body_style(t)
+                },
             );
         }
         if let Some(thumb) = self.thumb_rect() {
@@ -1205,6 +1760,19 @@ impl ConversationsView {
             children.push(EMPTY);
         }
         for (index, _, rect) in self.visible_messages() {
+            if self.sessions.current().context_start > 0
+                && index == self.sessions.current().context_start
+            {
+                let divider_id = NodeId(DIVIDER_BASE + index as u64);
+                tree.push(
+                    SemanticsNode::new(divider_id, Role::Label, DIVIDER_LABEL).with_bounds(Rect {
+                        y: rect.y - DIVIDER_HEIGHT,
+                        height: DIVIDER_HEIGHT,
+                        ..rect
+                    }),
+                );
+                children.push(divider_id);
+            }
             let message = &self.sessions.current().messages[index];
             let label = if message.role == "user" {
                 "You"
@@ -1254,6 +1822,359 @@ pub(crate) fn delete_id(index: usize) -> NodeId {
     NodeId(DELETE_BASE + index as u64)
 }
 
+fn more_button_part(
+    button: &Button,
+    title: &str,
+    menu_open: bool,
+    highlighted: bool,
+    t: &GeistTokens,
+) -> PartSpec {
+    let t = *t;
+    let color = if highlighted { t.fg } else { t.fg_muted };
+    let mut layout = row(28.0);
+    layout.size.width = taffy::Dimension::length(24.0);
+    let style = Style::new()
+        .base(BoxStyle::new().radius(6.0))
+        .when(PartStateFlags::HOVER, BoxStyle::new().bg(t.surface_hover))
+        .when(
+            PartStateFlags::PRESSED,
+            BoxStyle::new().bg(t.surface_active),
+        )
+        .when(
+            PartStateFlags::FOCUS_VISIBLE,
+            BoxStyle::new().focus_ring(1.0, 1.0, t.ring),
+        );
+    let mut semantics = SemanticsNode::new(
+        button.id(),
+        Role::Button,
+        format!("More options for {title}"),
+    )
+    .with_expanded(menu_open);
+    if menu_open {
+        semantics = semantics.with_controls([CHAT_MENU]);
+    }
+    PartSpec::new(button.id())
+        .layout(layout)
+        .interactive(true)
+        .cursor(CursorIcon::Pointer)
+        .state(
+            PartState::new()
+                .with_flag(PartStateFlags::PRESSED, button.is_pressed())
+                .with_flag(PartStateFlags::DISABLED, button.is_disabled()),
+        )
+        .semantics(semantics)
+        .style(style)
+        .render_slot(move |cx, rect, _| {
+            cx.draw_text_centered(
+                rect,
+                "⋯",
+                TextStyle::new(15.0, GeistTokens::rgb(color)).weight(600),
+            );
+        })
+}
+
+fn menu_item_part(button: &Button, t: &GeistTokens) -> PartSpec {
+    let t = *t;
+    let style = Style::new()
+        .base(BoxStyle::new().radius(6.0))
+        .when(PartStateFlags::HOVER, BoxStyle::new().bg(t.surface_hover))
+        .when(
+            PartStateFlags::PRESSED,
+            BoxStyle::new().bg(t.surface_active),
+        )
+        .when(
+            PartStateFlags::FOCUS_VISIBLE,
+            BoxStyle::new().focus_ring(1.0, 1.0, t.ring),
+        );
+    PartSpec::new(button.id())
+        .layout(row(32.0))
+        .interactive(true)
+        .cursor(CursorIcon::Pointer)
+        .state(
+            PartState::new()
+                .with_flag(PartStateFlags::PRESSED, button.is_pressed())
+                .with_flag(PartStateFlags::DISABLED, button.is_disabled()),
+        )
+        .semantics(SemanticsNode::new(button.id(), Role::MenuItem, "Delete"))
+        .style(style)
+        .render_slot(move |cx, rect, _| {
+            cx.draw_text_left(
+                Rect {
+                    x: rect.x + 10.0,
+                    y: rect.y + (rect.height - 18.0) * 0.5,
+                    width: (rect.width - 20.0).max(0.0),
+                    height: 18.0,
+                },
+                "Delete",
+                TextStyle::new(12.0, GeistTokens::rgb(t.danger)).weight(600),
+            );
+        })
+}
+
+fn dialog_button_part(
+    button: &Button,
+    label: &'static str,
+    danger: bool,
+    t: &GeistTokens,
+) -> PartSpec {
+    let t = *t;
+    let fg = if danger {
+        Color::from_rgb8(255, 255, 255)
+    } else {
+        t.fg
+    };
+    let style = if danger {
+        Style::new()
+            .base(BoxStyle::new().bg(t.danger).radius(8.0))
+            .when(
+                PartStateFlags::HOVER,
+                BoxStyle::new().bg(Color::from_rgb8(220, 38, 38)),
+            )
+            .when(
+                PartStateFlags::PRESSED,
+                BoxStyle::new().bg(Color::from_rgb8(185, 28, 28)),
+            )
+            .when(
+                PartStateFlags::FOCUS_VISIBLE,
+                BoxStyle::new().focus_ring(2.0, 2.0, t.ring),
+            )
+    } else {
+        t.interactive_style()
+    };
+    PartSpec::new(button.id())
+        .layout(taffy::Style {
+            size: taffy::Size {
+                width: taffy::Dimension::length(88.0),
+                height: taffy::Dimension::length(t.ctrl_height),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        })
+        .interactive(true)
+        .cursor(CursorIcon::Pointer)
+        .state(
+            PartState::new()
+                .with_flag(PartStateFlags::PRESSED, button.is_pressed())
+                .with_flag(PartStateFlags::DISABLED, button.is_disabled()),
+        )
+        .semantics(button.semantics_node(label, Rect::default()))
+        .style(style)
+        .render_slot(move |cx, rect, _| {
+            cx.draw_text_centered(
+                rect,
+                label,
+                TextStyle::new(12.0, GeistTokens::rgb(fg)).weight(600),
+            );
+        })
+}
+
+fn build_chat_menu(
+    tree: &mut UnstyledTree,
+    button: &Button,
+    anchor: Rect,
+    viewport: Size,
+    t: &GeistTokens,
+) {
+    let size = Size {
+        width: 168.0_f64.min((viewport.width - 24.0).max(1.0)),
+        height: 40.0,
+    };
+    let rect = compute_popup_position(
+        anchor,
+        size,
+        viewport,
+        PopupOptions::default()
+            .with_side(PopupSide::Bottom)
+            .with_align(PopupAlign::End)
+            .with_offset(4.0),
+    )
+    .rect;
+    let mut layout = flex_col(0.0);
+    layout.position = taffy::Position::Absolute;
+    layout.inset.top = taffy::LengthPercentageAuto::length(rect.y as f32);
+    layout.inset.left = taffy::LengthPercentageAuto::length(rect.x as f32);
+    layout.size.width = taffy::Dimension::length(rect.width as f32);
+    layout.size.height = taffy::Dimension::length(rect.height as f32);
+    layout.padding = taffy::Rect::length(4.0);
+    tree.add_part(
+        None,
+        PartSpec::new(CHAT_MENU)
+            .layout(layout)
+            .style(t.overlay_style())
+            .interactive(true)
+            .cursor(CursorIcon::Default)
+            .semantics(SemanticsNode::new(CHAT_MENU, Role::Menu, "Chat options")),
+    );
+    tree.add_part(Some(CHAT_MENU), menu_item_part(button, t));
+}
+
+fn truncate_title(title: &str) -> String {
+    let mut chars = title.chars();
+    let mut short: String = chars.by_ref().take(60).collect();
+    if chars.next().is_some() || title.contains('…') {
+        short.push('…');
+    }
+    short
+}
+
+fn wrap_body(text: &str, max: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > max {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn build_delete_dialog(
+    tree: &mut UnstyledTree,
+    cancel: &Button,
+    delete: &Button,
+    title: &str,
+    viewport: Size,
+    t: &GeistTokens,
+) {
+    let t = *t;
+    let title = truncate_title(title);
+    let body = format!("This will permanently delete “{title}”.");
+    let lines = wrap_body(&body, 46);
+    let body_height = 18.0 * lines.len() as f64;
+    let width = 380.0_f64.min((viewport.width - 32.0).max(220.0));
+    let height = 126.0 + body_height;
+    let x = ((viewport.width - width) * 0.5).max(0.0);
+    let y = ((viewport.height - height) * 0.5).max(0.0);
+
+    let full = taffy::Style {
+        position: taffy::Position::Absolute,
+        inset: taffy::Rect::length(0.0),
+        size: taffy::Size {
+            width: taffy::Dimension::percent(1.0),
+            height: taffy::Dimension::percent(1.0),
+        },
+        ..Default::default()
+    };
+    tree.add_part(
+        None,
+        PartSpec::new(CHAT_DIALOG_ROOT)
+            .layout(full.clone())
+            .semantics(SemanticsNode::new(
+                CHAT_DIALOG_ROOT,
+                Role::Group,
+                "Delete chat dialog",
+            )),
+    );
+
+    tree.add_part(
+        Some(CHAT_DIALOG_ROOT),
+        PartSpec::new(DIALOG_BACKDROP)
+            .layout(full.clone())
+            .style(Style::new().base(BoxStyle::new().bg(Color::from_rgba8(0, 0, 0, 150))))
+            .interactive(true)
+            .cursor(CursorIcon::Default)
+            .semantics(SemanticsNode::new(
+                DIALOG_BACKDROP,
+                Role::Group,
+                "Dialog backdrop",
+            )),
+    );
+
+    let mut layout = flex_col(10.0);
+    layout.position = taffy::Position::Absolute;
+    layout.inset.top = taffy::LengthPercentageAuto::length(y as f32);
+    layout.inset.left = taffy::LengthPercentageAuto::length(x as f32);
+    layout.size.width = taffy::Dimension::length(width as f32);
+    layout.size.height = taffy::Dimension::length(height as f32);
+    layout.padding = taffy::Rect::length(20.0);
+    tree.add_part(
+        Some(CHAT_DIALOG_ROOT),
+        PartSpec::new(DELETE_DIALOG)
+            .layout(layout)
+            .style(t.overlay_style())
+            .interactive(true)
+            .cursor(CursorIcon::Default)
+            .semantics(
+                SemanticsNode::new(DELETE_DIALOG, Role::Dialog, "Delete chat?")
+                    .with_modal(true)
+                    .with_labelled_by([DELETE_DIALOG_TITLE]),
+            ),
+    );
+    tree.add_part(
+        Some(DELETE_DIALOG),
+        caption(
+            DELETE_DIALOG_TITLE,
+            "Delete chat?",
+            row(24.0),
+            t.fg,
+            16.0,
+            650,
+        )
+        .semantics(SemanticsNode::new(
+            DELETE_DIALOG_TITLE,
+            Role::Label,
+            "Delete chat?",
+        )),
+    );
+    let body_label = body.clone();
+    tree.add_part(
+        Some(DELETE_DIALOG),
+        PartSpec::new(DELETE_DIALOG_BODY)
+            .layout(row(body_height as f32))
+            .semantics(SemanticsNode::new(
+                DELETE_DIALOG_BODY,
+                Role::Label,
+                body_label,
+            ))
+            .render_slot(move |cx, rect, _| {
+                let style = TextStyle::new(13.0, GeistTokens::rgb(t.fg_muted));
+                for (index, line) in lines.iter().enumerate() {
+                    cx.draw_text_left(
+                        Rect {
+                            x: rect.x,
+                            y: rect.y + index as f64 * 18.0,
+                            width: rect.width,
+                            height: 18.0,
+                        },
+                        line,
+                        style,
+                    );
+                }
+            }),
+    );
+    let mut actions = flex_row(t.gap);
+    actions.justify_content = taffy::JustifyContent::FLEX_END;
+    actions.size.height = taffy::Dimension::length(t.ctrl_height);
+    tree.add_part(
+        Some(DELETE_DIALOG),
+        PartSpec::new(DIALOG_ACTIONS)
+            .layout(actions)
+            .semantics(SemanticsNode::new(
+                DIALOG_ACTIONS,
+                Role::Group,
+                "Dialog actions",
+            )),
+    );
+    tree.add_part(
+        Some(DIALOG_ACTIONS),
+        dialog_button_part(cancel, "Cancel", false, &t),
+    );
+    tree.add_part(
+        Some(DIALOG_ACTIONS),
+        dialog_button_part(delete, "Delete", true, &t),
+    );
+}
+
 fn new_editor(platform: PlatformProfile, text: String) -> TextInput {
     TextInput::multiline(EDITOR, text, platform)
         .with_page_lines(3)
@@ -1282,6 +2203,97 @@ fn inset(rect: Rect, x: f64, y: f64) -> Rect {
 
 fn body_style(t: &GeistTokens) -> TextStyle {
     TextStyle::new(14.0, GeistTokens::rgb(t.fg)).line_height(1.5)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContextLevel {
+    Normal,
+    Warning,
+    Full,
+}
+
+/// Thresholds for the composer meter: muted below 80%, warning from 80%,
+/// danger once the window is effectively full (95%).
+pub(crate) fn context_level(used: u64, window: u64) -> ContextLevel {
+    if window == 0 {
+        return ContextLevel::Normal;
+    }
+    let ratio = used as f64 / window as f64;
+    if ratio >= 0.95 {
+        ContextLevel::Full
+    } else if ratio >= 0.8 {
+        ContextLevel::Warning
+    } else {
+        ContextLevel::Normal
+    }
+}
+
+/// `1600` → `1.6k`, `2048` → `2k`, `16384` → `16k`. Windows come from
+/// `n_ctx` in powers of two, so using 1024 keeps them round.
+pub(crate) fn compact_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    let value = tokens as f64 / 1_024.0;
+    let text = if value < 10.0 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.0}")
+    };
+    let text = text.trim_end_matches(".0");
+    format!("{text}k")
+}
+
+/// `1600` → `1.6 thousand`, `2048` → `2 thousand`.
+fn thousands(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    let value = tokens as f64 / 1_024.0;
+    let text = if value < 10.0 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.0}")
+    };
+    format!("{} thousand", text.trim_end_matches(".0"))
+}
+
+fn summary_body_part(summary: &str, t: &GeistTokens) -> PartSpec {
+    let t = *t;
+    let lines = wrap_body(summary, 72);
+    let height = 18.0 * lines.len() as f64 + 16.0;
+    let mut layout = taffy::Style {
+        size: taffy::Size {
+            width: taffy::Dimension::percent(1.0),
+            height: taffy::Dimension::length(height as f32),
+        },
+        padding: taffy::Rect::length(8.0),
+        flex_shrink: 0.0,
+        ..Default::default()
+    };
+    layout.size.width = taffy::Dimension::percent(1.0);
+    PartSpec::new(SUMMARY_TEXT)
+        .layout(layout)
+        .style(Style::new().base(BoxStyle::new().bg(t.surface).radius(8.0)))
+        .semantics(SemanticsNode::new(
+            SUMMARY_TEXT,
+            Role::Label,
+            summary.to_owned(),
+        ))
+        .render_slot(move |cx, rect, _| {
+            let style = TextStyle::new(12.0, GeistTokens::rgb(t.fg_muted));
+            for (index, line) in lines.iter().enumerate() {
+                cx.draw_text_left(
+                    Rect {
+                        y: rect.y + index as f64 * 18.0,
+                        height: 18.0,
+                        ..rect
+                    },
+                    line,
+                    style,
+                );
+            }
+        })
 }
 
 fn message_width(width: f64, role: &str) -> f64 {
