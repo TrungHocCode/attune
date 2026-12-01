@@ -1,6 +1,6 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-11-30T13:50:03Z",
+  "generated_at": "2026-12-01T21:16:33Z",
   "llama_cpp": {
     "tag": "b12845",
     "assets": [
@@ -1386,7 +1386,7 @@
           "quant": "q4_k_m",
           "repo": "ibm-granite/granite-4.2-8b-GGUF",
           "file": "granite-4.2-8b-Q4_K_M.gguf",
-          "revision": "93f3f6a8938ee922b784cf4e5b4203cd3428df8f",
+          "revision": "40810e10af3567962da08f06a982d795f4238bd5",
           "size": 5347917952,
           "sha256": "16a9369d0805f80b7377d25d87f937a90c05dc04ad79173a52001e42c9aab311"
         },
@@ -1394,7 +1394,7 @@
           "quant": "q8_0",
           "repo": "ibm-granite/granite-4.2-8b-GGUF",
           "file": "granite-4.2-8b-Q8_0.gguf",
-          "revision": "93f3f6a8938ee922b784cf4e5b4203cd3428df8f",
+          "revision": "40810e10af3567962da08f06a982d795f4238bd5",
           "size": 9345613952,
           "sha256": "fb66ad5750680c77c76b9dc095961375f14fc88ba15fd5fc084ef6e6701bad77"
         }
@@ -1906,7 +1906,7 @@
           "quant": "q4_k_m",
           "repo": "ibm-granite/granite-4.2-30b-GGUF",
           "file": "granite-4.2-30b-Q4_K_M.gguf",
-          "revision": "27b350a791e81d9a4d1ddca1c49282e9ec533768",
+          "revision": "b9528693a048ec5dd5a93a5ffd08595e71aa66b7",
           "size": 17721455328,
           "sha256": "f299dace85d77ee0e24ca0b6720bd211b1f4cd1f65b9c0a2111e79692e29c9be"
         },
@@ -1914,7 +1914,7 @@
           "quant": "q8_0",
           "repo": "ibm-granite/granite-4.2-30b-GGUF",
           "file": "granite-4.2-30b-Q8_0.gguf",
-          "revision": "27b350a791e81d9a4d1ddca1c49282e9ec533768",
+          "revision": "b9528693a048ec5dd5a93a5ffd08595e71aa66b7",
           "size": 31111705312,
           "sha256": "005b0933353e9ba219b26e2667705bdb8dbc74eb50e4a4e6cb70fca108710f81"
         }
