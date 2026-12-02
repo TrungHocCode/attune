@@ -17,6 +17,11 @@ struct Cli {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
-    commands::dispatch(cli.command)
+    // Unoptimized builds of the clap parser for this many subcommands overflow
+    // Windows' 1 MiB main-thread stack, so run on a thread with room to spare.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| commands::dispatch(Cli::parse().command))?
+        .join()
+        .map_err(|_| anyhow::anyhow!("attune stopped unexpectedly"))?
 }
