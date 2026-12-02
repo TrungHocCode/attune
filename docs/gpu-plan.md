@@ -1,7 +1,6 @@
 # GPU Plan (M7 — background)
 
-> Status: **superseded.** This was the early proposal. The design that shipped is
-> [docs/superpowers/specs/2026-11-28-gpu-design.md](superpowers/specs/2026-11-28-gpu-design.md),
+> Status: **superseded.** This was the early proposal. The design that shipped was
 > released in v0.7.0. Results are in ROADMAP M7. Kept for background; the
 > "today" statements below describe attune before v0.7.0.
 
