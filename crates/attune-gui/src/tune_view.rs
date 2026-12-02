@@ -1832,4 +1832,71 @@ mod tests {
             .is_some());
         std::fs::remove_file(path).expect("remove test profile");
     }
+
+    #[test]
+    fn a_missing_model_is_offered_for_download_in_the_chat_popup() {
+        use crate::conversations_view::{MODEL, NEW_CHAT};
+        use crate::serve_view::MODEL_POPUP;
+
+        let mut app = AttuneGuiApp::new();
+        app.tune.profiles_loaded = true;
+        let tag = format!("attune-missing-{}", std::process::id());
+        let mut profile = attune_profile::Profile {
+            name: "Missing fixture".into(),
+            ..Default::default()
+        };
+        profile.model.path = format!("~/.attune/models/Qwen/{tag}/m.gguf");
+        profile.model.source = Some(attune_profile::ModelSource {
+            repo: format!("Qwen/{tag}"),
+            file: "m.gguf".into(),
+            revision: "main".into(),
+            sha256: "a".repeat(64),
+            size: 2_500_000_000,
+        });
+        app.tune.upsert_profile(SavedProfile {
+            path: std::env::temp_dir().join(format!("attune-missing-{tag}.json")),
+            profile,
+        });
+        let mut harness = TestHarness::new(
+            app,
+            Size {
+                width: 760.0,
+                height: 480.0,
+            },
+        );
+        harness.click_node(NEW_CHAT);
+        harness.click_node(MODEL);
+        let tree = harness.semantics().expect("model popup");
+        let row = tree
+            .nodes
+            .iter()
+            .find(|node| node.label.starts_with("m, "))
+            .expect("missing model row");
+        assert!(
+            row.label.contains("not downloaded (2.5 GB)"),
+            "{}",
+            row.label
+        );
+
+        harness.click_node(row.id);
+        let tree = harness.semantics().expect("download offer");
+        assert!(tree.find(MODEL_POPUP).is_some(), "the popup stays open");
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|node| node.label.contains("is not downloaded yet (2.5 GB)")),
+            "{:?}",
+            tree.nodes
+                .iter()
+                .map(|node| node.label.as_ref())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|node| node.label == "Download 2.5 GB and start"),
+            "no download action"
+        );
+        assert!(audit_semantics_tree(&tree).is_empty(), "{:?}", tree.audit());
+    }
 }

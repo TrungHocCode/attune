@@ -510,7 +510,13 @@ impl ServeView {
                         .map(|row| (row.profile.clone(), row.size))
                 });
                 match (index, missing) {
-                    (Some(_), Some((entry, size))) if self.job.is_none() => {
+                    (Some(_), Some((entry, size))) => {
+                        // Never download silently, and never spawn a worker just
+                        // to find out the model is missing: offer it directly.
+                        if let Some(job) = self.job.take() {
+                            job.stop.request();
+                        }
+                        self.pending = None;
                         self.status = Status::NeedsDownload {
                             profile: entry.path.clone(),
                             size,
