@@ -415,8 +415,7 @@ These are real failure modes the bench will not catch:
 
 ## M7 GPU spike (2026-11-28)
 
-This measurement settles the two open decisions in
-`docs/superpowers/specs/2026-11-28-gpu-design.md`.
+This measurement settles the two open decisions in the M7 GPU design.
 
 **Setup:**
 - Machine: RTX 4050 Laptop 6 GB (driver 561.00, about 5.9 GB free) + Core 5 210H, Windows 11.

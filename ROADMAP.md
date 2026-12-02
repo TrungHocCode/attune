@@ -141,7 +141,6 @@ their machine running, with no manual downloads.
   every model marked as fitting loads and serves; valid daily catalogs
   (revised 2026-11-28 from "7 consecutive days", see below); works offline; interrupted downloads resume and corrupted files
   are rejected.
-- Design: [docs/superpowers/specs/2026-11-26-recommend-design.md](docs/superpowers/specs/2026-11-26-recommend-design.md).
 - Results 2026-11-27 (Windows 11, Core 5 210H, llama.cpp b11804 CPU, see
   [docs/benchmark-methodology.md](docs/benchmark-methodology.md#m6-recommend-acceptance-2026-11-27)):
   zero manual downloads, empty home to first reply in 67.9 s including 0.66 GB
@@ -153,7 +152,7 @@ their machine running, with no manual downloads.
   - The bar was 7 consecutive days, later cut to 2 scheduled runs, and finally closed on the verified manual run (2026-11-27, 66 models) plus monitoring of the scheduled runs.
   - Why: users never depend on a fresh catalog, because loading falls back from a stale cache to the built-in snapshot (now 66 models).
   - A failing daily run is a bug for a patch release, not a blocker.
-- Friendly path, added to M6 (design [2026-11-27-friendly-design.md](docs/superpowers/specs/2026-11-27-friendly-design.md)):
+- Friendly path, added to M6:
   - One-line install and release binaries (#127).
   - `attune recommend` (#121), `attune chat` (#122), and `attune run <model>` (#126).
 - Release acceptance 2026-11-28 (same machine, v0.6.0 from GitHub, empty `ATTUNE_HOME`):
@@ -183,7 +182,7 @@ their machine running, with no manual downloads.
   - `bench --device gpu` calibration (#135).
   - Profile v3 (#136).
   - `--device` on `tune` (#137), `recommend` (#138), `serve` (#139) and `run` (#141).
-- **Design:** [docs/superpowers/specs/2026-11-28-gpu-design.md](docs/superpowers/specs/2026-11-28-gpu-design.md). Measurement spike: [docs/benchmark-methodology.md](docs/benchmark-methodology.md#m7-gpu-spike-2026-11-28) (#132).
+- **Measurement spike:** [docs/benchmark-methodology.md](docs/benchmark-methodology.md#m7-gpu-spike-2026-11-28) (#132).
 - **Spike decisions:**
   - Vulkan is the default GPU build: decode is within 5% of CUDA, at 37 MB instead of about 660 MB.
   - attune chooses `-ngl` itself, because llama.cpp's auto-fit is 1.5–2.1× slower at the same context.
