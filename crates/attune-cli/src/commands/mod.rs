@@ -300,6 +300,10 @@ pub enum Command {
         /// System prompt sent before the conversation
         #[arg(long, value_name = "TEXT")]
         system: Option<String>,
+        /// Turn the model's thinking on or off for every request
+        /// (default: leave the model's own choice)
+        #[arg(long, value_enum, value_name = "MODE")]
+        think: Option<chat::ThinkMode>,
     },
     /// List catalog models that fit this machine (the canonical browser;
     /// `tune` without a model is the same thing)
@@ -565,7 +569,13 @@ pub fn dispatch(command: Command) -> Result<()> {
             url,
             api_key,
             system,
-        } => chat::run(&url, api_key.as_deref(), system.as_deref()),
+            think,
+        } => chat::run(
+            &url,
+            api_key.as_deref(),
+            system.as_deref(),
+            think.map(attune_serve::Thinking::from).unwrap_or_default(),
+        ),
         Command::Run {
             model,
             quant,
@@ -894,6 +904,29 @@ mod tests {
                 assert_eq!(ctx, Some(2_048));
             }
             _ => panic!("expected the estimate subcommand"),
+        }
+    }
+
+    #[test]
+    fn chat_parses_the_think_flag() {
+        let cli = crate::Cli::try_parse_from(["attune", "chat", "--think", "off"])
+            .expect("chat --think off should parse");
+        match cli.command {
+            Command::Chat { think, .. } => {
+                let thinking = think.map(attune_serve::Thinking::from).unwrap_or_default();
+                assert_eq!(thinking, attune_serve::Thinking::Off);
+            }
+            _ => panic!("expected the chat subcommand"),
+        }
+
+        let cli = crate::Cli::try_parse_from(["attune", "chat"])
+            .expect("chat should parse without --think");
+        match cli.command {
+            Command::Chat { think, .. } => {
+                let thinking = think.map(attune_serve::Thinking::from).unwrap_or_default();
+                assert_eq!(thinking, attune_serve::Thinking::Default);
+            }
+            _ => panic!("expected the chat subcommand"),
         }
     }
 
