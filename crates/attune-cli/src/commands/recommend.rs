@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 
 use anyhow::{anyhow, Result};
 use attune_estimate::model::registry::{load_catalog, Catalog};
+use attune_estimate::model::scores::builtin_scores;
 use attune_estimate::{HwInputs, Quant};
 use attune_tune::recommend::{recommend, RecommendOptions, RecommendRow, Verdict};
 use attune_tune::{Device, GpuTarget};
@@ -16,6 +17,8 @@ const PROMPT_TOKENS: u64 = 512;
 const GEN_TOKENS: u64 = 128;
 /// Non-pick rows shown per tier without `--all`.
 const EXTRA_PER_TIER: usize = 2;
+/// Why a score is not a fair head-to-head: each publisher ran its own setup.
+pub const SCORES_FOOTER: &str = "Scores are reported by each publisher for the full-precision model; test setups differ, so treat small gaps as noise.";
 
 /// Parse `--max-ram` (`4G`, `4GB`, `512M`; decimal units).
 pub fn parse_size(input: &str) -> Result<f64> {
@@ -92,6 +95,15 @@ fn runs_on(row: &RecommendRow) -> String {
     }
 }
 
+/// The `MMLU-Pro` cell: one decimal, or `—` when the publisher reported no
+/// MMLU-Pro score (scores are shown, never guessed).
+fn mmlu_pro_cell(row: &RecommendRow) -> String {
+    row.reported_scores
+        .as_ref()
+        .and_then(|scores| scores.mmlu_pro.as_ref())
+        .map_or_else(|| "—".to_string(), |score| format!("{:.1}", score.value))
+}
+
 /// Column width for the model name; longer names are truncated so one long
 /// catalog label cannot push every other column out of alignment.
 const MODEL_COL: usize = 26;
@@ -147,8 +159,8 @@ pub fn render_recommend(
     let _ = writeln!(out, "{machine}\n");
     let _ = writeln!(
         out,
-        "  {:<MODEL_COL$} {:<7} {:>9} {:>8} {:>10} {:>12}  {:<14} Fit",
-        "Model", "Quant", "Download", "RAM", "Speed", "First reply", "Runs on",
+        "  {:<MODEL_COL$} {:<7} {:>9} {:>8} {:>10} {:>12} {:>9}  {:<14} Fit",
+        "Model", "Quant", "Download", "RAM", "Speed", "First reply", "MMLU-Pro", "Runs on",
     );
     let mut shown_per_tier = [0_usize; 4];
     for row in rows {
@@ -168,17 +180,20 @@ pub fn render_recommend(
         };
         let _ = writeln!(
             out,
-            "{mark} {} {:<7} {:>9} {:>8} {:>6.1} tok/s {:>10.1} s  {:<14} {}",
+            "{mark} {} {:<7} {:>9} {:>8} {:>6.1} tok/s {:>10.1} s {:>9}  {:<14} {}",
             model_cell(&row.display),
             row.quant.as_str(),
             gb(row.download_bytes as f64),
             gb(row.ram_bytes as f64),
             row.decode_tps,
             row.ttft_ms / 1000.0,
+            mmlu_pro_cell(row),
             runs_on(row),
             fit_label(row.verdict),
         );
     }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{SCORES_FOOTER}");
     let _ = writeln!(out);
     match rows.iter().find(|r| r.star) {
         Some(star) => {
@@ -230,7 +245,7 @@ pub fn run(
     gpu: Option<&GpuTarget>,
 ) -> Result<()> {
     let loaded = load_catalog(refresh_catalog);
-    let rows = recommend_report(
+    let mut rows = recommend_report(
         &loaded.catalog,
         hw,
         avail_bytes,
@@ -239,6 +254,12 @@ pub fn run(
         device,
         gpu,
     );
+    // Display only: ranking above never sees the scores, and a model with no
+    // entry keeps `None` (JSON omits it, the table shows `—`).
+    let scores = builtin_scores();
+    for row in &mut rows {
+        row.reported_scores = scores.get(&row.model_id).cloned();
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
@@ -265,6 +286,7 @@ pub fn run(
 mod tests {
     use super::*;
     use attune_estimate::model::registry::{parse_catalog, SNAPSHOT};
+    use attune_estimate::model::scores::{ModelScores, Score};
     use attune_estimate::Quant;
     use attune_tune::recommend::Tier;
 
@@ -439,6 +461,7 @@ mod tests {
                 gpu_layers: None,
                 n_layers: None,
                 active_params: None,
+                reported_scores: None,
             }
         }
 
@@ -496,6 +519,7 @@ mod tests {
             gpu_layers,
             n_layers,
             active_params: None,
+            reported_scores: None,
         }
     }
 
@@ -550,5 +574,62 @@ mod tests {
         );
         assert!(!text.contains("GPU RTX"), "{text}");
         assert!(text.contains("CPU"), "{text}");
+    }
+
+    fn mmlu_pro(value: f64) -> ModelScores {
+        ModelScores {
+            mmlu_pro: Some(Score {
+                value,
+                source: "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507".to_string(),
+                note: None,
+            }),
+            ..ModelScores::default()
+        }
+    }
+
+    #[test]
+    fn table_shows_reported_mmlu_pro_and_dash() {
+        let mut scored = row_for("cpu", None, Some(32));
+        scored.display = "Scored 4B".to_string();
+        scored.reported_scores = Some(mmlu_pro(69.6));
+        let mut unscored = row_for("cpu", None, Some(32));
+        unscored.display = "Unscored 4B".to_string();
+        unscored.star = false;
+        unscored.pick = false;
+
+        let text = render_recommend(
+            &[scored, unscored],
+            hw(),
+            9e9,
+            true,
+            "cached 2026-11-26",
+            false,
+            None,
+        );
+        assert!(text.contains("MMLU-Pro"), "{text}");
+        assert!(text.contains("69.6"), "{text}");
+        assert!(text.contains('—'), "{text}");
+        assert!(text.contains(SCORES_FOOTER), "{text}");
+
+        // The footer sits after the rows and before the hint.
+        let footer = text.find(SCORES_FOOTER).expect("footer");
+        let hint = text.find("Next:").expect("hint");
+        let rows_at = text.rfind("69.6").expect("scored row");
+        assert!(rows_at < footer && footer < hint, "{text}");
+    }
+
+    #[test]
+    fn json_includes_reported_scores_only_when_present() {
+        let mut scored = row_for("cpu", None, Some(32));
+        scored.reported_scores = Some(mmlu_pro(69.6));
+        let plain = row_for("cpu", None, Some(32));
+
+        let json = serde_json::to_string(&[&scored, &plain]).expect("serialize");
+        assert_eq!(json.matches("\"reported_scores\"").count(), 1, "{json}");
+        assert!(json.contains("\"mmlu_pro\""), "{json}");
+        assert!(json.contains("\"value\":69.6"), "{json}");
+
+        let alone = serde_json::to_string(&plain).expect("serialize");
+        assert!(!alone.contains("reported_scores"), "{alone}");
     }
 }

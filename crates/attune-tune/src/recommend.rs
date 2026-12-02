@@ -5,6 +5,7 @@
 
 use crate::sweep::{Device, GpuTarget};
 use attune_estimate::model::registry::{CatalogFile, CatalogModel};
+use attune_estimate::model::scores::ModelScores;
 use attune_estimate::{
     decode_weight_bytes, default_compute_buffer_bytes, host_resident_bytes, kv_bytes_per_token,
     kv_filled_tokens, max_gpu_layers, moe_active_params_for_arch, offload_layers,
@@ -119,6 +120,10 @@ pub struct RecommendRow {
     /// still holds every expert.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_params: Option<u64>,
+    /// Publisher-reported benchmark scores, when the catalog has any for this
+    /// model. Display only: ranking never reads them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_scores: Option<ModelScores>,
 }
 
 /// Inputs that are not per model.
@@ -240,6 +245,7 @@ fn catalog_row(
         gpu_layers: None,
         n_layers: Some(offload_layers(model.arch.n_layer)),
         active_params,
+        reported_scores: None,
     }
 }
 
@@ -367,6 +373,7 @@ fn gpu_row(
         gpu_layers: Some(gpu_layers),
         n_layers: Some(offloadable),
         active_params,
+        reported_scores: None,
     })
 }
 
