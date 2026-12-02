@@ -1,0 +1,385 @@
+{
+  "schema": "attune-scores/1",
+  "models": {
+    "granite-3.3-2b-instruct": {
+      "math_500": {
+        "value": 58.09,
+        "source": "https://huggingface.co/ibm-granite/granite-3.3-2b-instruct"
+      },
+      "ifeval": {
+        "value": 65.8,
+        "source": "https://huggingface.co/ibm-granite/granite-3.3-2b-instruct",
+        "note": "metric not stated"
+      }
+    },
+    "granite-3.3-8b-instruct": {
+      "math_500": {
+        "value": 69.02,
+        "source": "https://huggingface.co/ibm-granite/granite-3.3-8b-instruct"
+      },
+      "ifeval": {
+        "value": 74.82,
+        "source": "https://huggingface.co/ibm-granite/granite-3.3-8b-instruct",
+        "note": "metric not stated"
+      }
+    },
+    "granite-4.0-1b": {
+      "mmlu_pro": {
+        "value": 34.02,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-1b",
+        "note": "5-shot CoT"
+      },
+      "gpqa_diamond": {
+        "value": 29.91,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-1b",
+        "note": "GPQA, subset not stated; 0-shot CoT"
+      },
+      "ifeval": {
+        "value": 73.94,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-1b",
+        "note": "prompt strict"
+      }
+    },
+    "granite-4.0-h-1b": {
+      "mmlu_pro": {
+        "value": 32.86,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-h-1b",
+        "note": "5-shot CoT"
+      },
+      "gpqa_diamond": {
+        "value": 29.69,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-h-1b",
+        "note": "GPQA, subset not stated; 0-shot CoT"
+      },
+      "ifeval": {
+        "value": 74.68,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-h-1b",
+        "note": "prompt strict"
+      }
+    },
+    "granite-4.0-h-micro": {
+      "mmlu_pro": {
+        "value": 43.48,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-h-micro",
+        "note": "5-shot CoT"
+      },
+      "gpqa_diamond": {
+        "value": 32.15,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-h-micro",
+        "note": "GPQA, subset not stated; 0-shot CoT"
+      },
+      "ifeval": {
+        "value": 81.71,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-h-micro",
+        "note": "prompt strict"
+      }
+    },
+    "granite-4.0-h-tiny": {
+      "mmlu_pro": {
+        "value": 44.94,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-h-tiny",
+        "note": "5-shot CoT"
+      },
+      "gpqa_diamond": {
+        "value": 32.59,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-h-tiny",
+        "note": "GPQA, subset not stated; 0-shot CoT"
+      },
+      "ifeval": {
+        "value": 78.1,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-h-tiny",
+        "note": "prompt strict"
+      }
+    },
+    "granite-4.0-micro": {
+      "mmlu_pro": {
+        "value": 44.5,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-micro",
+        "note": "5-shot CoT"
+      },
+      "gpqa_diamond": {
+        "value": 30.14,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-micro",
+        "note": "GPQA, subset not stated; 0-shot CoT"
+      },
+      "ifeval": {
+        "value": 79.12,
+        "source": "https://huggingface.co/ibm-granite/granite-4.0-micro",
+        "note": "prompt strict"
+      }
+    },
+    "granite-4.1-3b": {
+      "mmlu_pro": {
+        "value": 49.83,
+        "source": "https://huggingface.co/ibm-granite/granite-4.1-3b",
+        "note": "5-shot CoT"
+      },
+      "gpqa_diamond": {
+        "value": 31.7,
+        "source": "https://huggingface.co/ibm-granite/granite-4.1-3b",
+        "note": "GPQA, subset not stated; 0-shot CoT"
+      },
+      "ifeval": {
+        "value": 82.3,
+        "source": "https://huggingface.co/ibm-granite/granite-4.1-3b",
+        "note": "average of prompt and instruction scores"
+      }
+    },
+    "granite-4.1-8b": {
+      "mmlu_pro": {
+        "value": 55.99,
+        "source": "https://huggingface.co/ibm-granite/granite-4.1-8b",
+        "note": "5-shot CoT"
+      },
+      "gpqa_diamond": {
+        "value": 41.96,
+        "source": "https://huggingface.co/ibm-granite/granite-4.1-8b",
+        "note": "GPQA, subset not stated; 0-shot CoT"
+      },
+      "ifeval": {
+        "value": 87.06,
+        "source": "https://huggingface.co/ibm-granite/granite-4.1-8b",
+        "note": "average of prompt and instruction scores"
+      }
+    },
+    "granite-4.2-3b": {
+      "mmlu_pro": {
+        "value": 67.84,
+        "source": "https://huggingface.co/ibm-granite/granite-4.2-3b",
+        "note": "thinking mode"
+      },
+      "gpqa_diamond": {
+        "value": 54.8,
+        "source": "https://huggingface.co/ibm-granite/granite-4.2-3b",
+        "note": "GPQA, subset not stated; thinking mode"
+      }
+    },
+    "granite-4.2-8b": {
+      "mmlu_pro": {
+        "value": 74.04,
+        "source": "https://huggingface.co/ibm-granite/granite-4.2-8b",
+        "note": "thinking mode"
+      },
+      "gpqa_diamond": {
+        "value": 64.14,
+        "source": "https://huggingface.co/ibm-granite/granite-4.2-8b",
+        "note": "GPQA, subset not stated; thinking mode"
+      }
+    },
+    "ministral-3-3b-instruct-2512": {
+      "math_500": {
+        "value": 83.0,
+        "source": "https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512",
+        "note": "MATH maj@1, not MATH-500"
+      }
+    },
+    "ministral-3-8b-instruct-2512": {
+      "math_500": {
+        "value": 87.6,
+        "source": "https://huggingface.co/mistralai/Ministral-3-8B-Instruct-2512",
+        "note": "MATH maj@1, not MATH-500"
+      }
+    },
+    "phi-3.5-mini-instruct": {
+      "mmlu_pro": {
+        "value": 47.4,
+        "source": "https://huggingface.co/microsoft/Phi-3.5-mini-instruct",
+        "note": "0-shot CoT"
+      },
+      "gpqa_diamond": {
+        "value": 30.4,
+        "source": "https://huggingface.co/microsoft/Phi-3.5-mini-instruct",
+        "note": "GPQA, subset not stated; 0-shot CoT"
+      },
+      "math_500": {
+        "value": 48.5,
+        "source": "https://huggingface.co/microsoft/Phi-3.5-mini-instruct",
+        "note": "MATH, not MATH-500; 0-shot CoT"
+      }
+    },
+    "phi-4-mini-instruct": {
+      "mmlu_pro": {
+        "value": 52.8,
+        "source": "https://huggingface.co/microsoft/Phi-4-mini-instruct",
+        "note": "0-shot CoT"
+      },
+      "gpqa_diamond": {
+        "value": 25.2,
+        "source": "https://huggingface.co/microsoft/Phi-4-mini-instruct",
+        "note": "GPQA, subset not stated; 0-shot CoT"
+      },
+      "math_500": {
+        "value": 64.0,
+        "source": "https://huggingface.co/microsoft/Phi-4-mini-instruct",
+        "note": "MATH, not MATH-500; 0-shot CoT"
+      }
+    },
+    "qwen2-7b-instruct": {
+      "mmlu_pro": {
+        "value": 44.1,
+        "source": "https://huggingface.co/Qwen/Qwen2-7B-Instruct"
+      },
+      "gpqa_diamond": {
+        "value": 25.3,
+        "source": "https://huggingface.co/Qwen/Qwen2-7B-Instruct",
+        "note": "GPQA, subset not stated"
+      }
+    },
+    "qwen2.5-1.5b-instruct": {
+      "mmlu_pro": {
+        "value": 32.4,
+        "source": "https://arxiv.org/abs/2412.15115",
+        "note": "Qwen2.5 technical report Table 10"
+      },
+      "gpqa_diamond": {
+        "value": 29.8,
+        "source": "https://arxiv.org/abs/2412.15115",
+        "note": "GPQA, subset not stated; Qwen2.5 technical report Table 10"
+      },
+      "math_500": {
+        "value": 55.2,
+        "source": "https://arxiv.org/abs/2412.15115",
+        "note": "MATH, not MATH-500; Qwen2.5 technical report Table 10"
+      },
+      "ifeval": {
+        "value": 42.5,
+        "source": "https://arxiv.org/abs/2412.15115",
+        "note": "metric not stated; Qwen2.5 technical report Table 10"
+      }
+    },
+    "qwen2.5-3b-instruct": {
+      "mmlu_pro": {
+        "value": 43.7,
+        "source": "https://arxiv.org/abs/2412.15115",
+        "note": "Qwen2.5 technical report Table 9"
+      },
+      "gpqa_diamond": {
+        "value": 30.3,
+        "source": "https://arxiv.org/abs/2412.15115",
+        "note": "GPQA, subset not stated; Qwen2.5 technical report Table 9"
+      },
+      "math_500": {
+        "value": 65.9,
+        "source": "https://arxiv.org/abs/2412.15115",
+        "note": "MATH, not MATH-500; Qwen2.5 technical report Table 9"
+      },
+      "ifeval": {
+        "value": 58.2,
+        "source": "https://arxiv.org/abs/2412.15115",
+        "note": "metric not stated; Qwen2.5 technical report Table 9"
+      }
+    },
+    "qwen2.5-7b-instruct": {
+      "mmlu_pro": {
+        "value": 56.3,
+        "source": "https://arxiv.org/abs/2412.15115",
+        "note": "Qwen2.5 technical report Table 8"
+      },
+      "gpqa_diamond": {
+        "value": 36.4,
+        "source": "https://arxiv.org/abs/2412.15115",
+        "note": "GPQA, subset not stated; Qwen2.5 technical report Table 8"
+      },
+      "math_500": {
+        "value": 75.5,
+        "source": "https://arxiv.org/abs/2412.15115",
+        "note": "MATH, not MATH-500; Qwen2.5 technical report Table 8"
+      },
+      "ifeval": {
+        "value": 71.2,
+        "source": "https://arxiv.org/abs/2412.15115",
+        "note": "metric not stated; Qwen2.5 technical report Table 8"
+      }
+    },
+    "qwen3-1.7b": {
+      "gpqa_diamond": {
+        "value": 40.1,
+        "source": "https://arxiv.org/abs/2505.09388",
+        "note": "thinking mode (default); Qwen3 technical report Table 19"
+      },
+      "math_500": {
+        "value": 93.4,
+        "source": "https://arxiv.org/abs/2505.09388",
+        "note": "thinking mode (default); Qwen3 technical report Table 19"
+      },
+      "ifeval": {
+        "value": 72.5,
+        "source": "https://arxiv.org/abs/2505.09388",
+        "note": "strict prompt; thinking mode (default); Qwen3 technical report Table 19"
+      }
+    },
+    "qwen3-4b": {
+      "gpqa_diamond": {
+        "value": 55.9,
+        "source": "https://arxiv.org/abs/2505.09388",
+        "note": "thinking mode (default); Qwen3 technical report Table 17"
+      },
+      "math_500": {
+        "value": 97.0,
+        "source": "https://arxiv.org/abs/2505.09388",
+        "note": "thinking mode (default); Qwen3 technical report Table 17"
+      },
+      "ifeval": {
+        "value": 81.9,
+        "source": "https://arxiv.org/abs/2505.09388",
+        "note": "strict prompt; thinking mode (default); Qwen3 technical report Table 17"
+      }
+    },
+    "qwen3-4b-instruct-2507": {
+      "mmlu_pro": {
+        "value": 69.6,
+        "source": "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507"
+      },
+      "gpqa_diamond": {
+        "value": 62.0,
+        "source": "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507",
+        "note": "GPQA, subset not stated"
+      },
+      "ifeval": {
+        "value": 83.4,
+        "source": "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507"
+      }
+    },
+    "qwen3-8b": {
+      "gpqa_diamond": {
+        "value": 62.0,
+        "source": "https://arxiv.org/abs/2505.09388",
+        "note": "thinking mode (default); Qwen3 technical report Table 17"
+      },
+      "math_500": {
+        "value": 97.4,
+        "source": "https://arxiv.org/abs/2505.09388",
+        "note": "thinking mode (default); Qwen3 technical report Table 17"
+      },
+      "ifeval": {
+        "value": 85.0,
+        "source": "https://arxiv.org/abs/2505.09388",
+        "note": "strict prompt; thinking mode (default); Qwen3 technical report Table 17"
+      }
+    },
+    "smollm2-1.7b-instruct": {
+      "mmlu_pro": {
+        "value": 19.3,
+        "source": "https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct",
+        "note": "MCF format"
+      },
+      "ifeval": {
+        "value": 56.7,
+        "source": "https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct",
+        "note": "average of prompt and instruction scores"
+      }
+    },
+    "smollm3-3b": {
+      "gpqa_diamond": {
+        "value": 41.7,
+        "source": "https://huggingface.co/HuggingFaceTB/SmolLM3-3B",
+        "note": "extended thinking (default)"
+      },
+      "ifeval": {
+        "value": 71.2,
+        "source": "https://huggingface.co/HuggingFaceTB/SmolLM3-3B",
+        "note": "extended thinking (default)"
+      }
+    }
+  }
+}

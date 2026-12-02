@@ -14,6 +14,7 @@ pub mod fetch;
 pub mod generate;
 pub mod gguf;
 pub mod registry;
+pub mod scores;
 
 pub use catalog::{parse_model, ModelEntry, MODEL_CATALOG};
 pub use fetch::{
