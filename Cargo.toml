@@ -8,6 +8,7 @@ members = [
     "crates/attune-profile",
     "crates/attune-backend",
     "crates/attune-serve",
+    "crates/attune-eval",
     "crates/attune-cli",
     "crates/attune-gui",
 ]
@@ -21,6 +22,7 @@ default-members = [
     "crates/attune-profile",
     "crates/attune-backend",
     "crates/attune-serve",
+    "crates/attune-eval",
     "crates/attune-cli",
 ]
 resolver = "2"

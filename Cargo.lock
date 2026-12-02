@@ -522,6 +522,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "attune-eval"
+version = "0.7.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "attune-fetch"
 version = "0.7.1"
 dependencies = [
