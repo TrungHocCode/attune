@@ -8,6 +8,7 @@ still works through its explicit `org/model` Hugging Face id, e.g.
 `attune estimate --model LiquidAI/LFM2-1.2B`, or with `--params`/`--arch`.
 Adding a publisher is a deliberate supply-chain change: update `publishers.json`,
 `TRUSTED_PUBLISHERS` in `registry.rs`, and the pinning test in the same PR.
+- **`scores.json`** holds benchmark scores that publishers report (`attune-scores/1`): MMLU-Pro, GPQA Diamond, MATH-500 and IFEval, keyed by catalog model id. It is hand-curated and compiled into attune. The daily Action does not touch it. Every value links to the model card or tech report it was copied from. A `note` records the setup when needed (thinking mode, or MATH rather than MATH-500). A benchmark the publisher did not report is left out, never guessed. `cargo test -p attune-estimate scores` checks the file.
 - **`publishers.json`** drives the daily GitHub Action (`.github/workflows/catalog.yml`), which regenerates `catalog.json` on the `catalog` branch. It holds:
   - `publishers` / `base_orgs`: the Hugging Face allow-list. It must match `TRUSTED_PUBLISHERS` in `crates/attune-estimate/src/model/registry.rs`, and a test enforces that.
   - `llama_cpp`: the pinned llama.cpp release and its assets per OS, arch and **variant**:
