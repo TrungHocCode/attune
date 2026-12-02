@@ -21,7 +21,7 @@ use attune_hal::HardwareInfo;
 use uicraft::prelude::*;
 
 use crate::conversation_sessions::WAKE_CHAT;
-use crate::conversations_view::{ConversationsView, Route, MODEL};
+use crate::conversations_view::{ConversationsView, Route, CHAT_OVERLAY_ROOT, MODEL};
 use crate::hardware_view::{HardwareView, ID_BTN_REDETECT};
 use crate::models_view::{ModelsState, ID_MODELS_GRID, ID_MODELS_SCROLLBAR};
 use crate::serve_view::{ServeView, MODEL_POPUP, MODEL_POPUP_ROOT, WAKE_SERVE};
@@ -162,6 +162,7 @@ struct AttuneGuiApp {
     models: ModelsState,
     tune: TuneView,
     conversations: ConversationsView,
+    chat_overlay: UnstyledTree,
     serve: ServeView,
     model_popup: UnstyledTree,
     bw_rx: Option<Receiver<f64>>,
@@ -222,6 +223,8 @@ impl AttuneGuiApp {
             models,
             tune: TuneView::new(platform),
             conversations: ConversationsView::new(platform),
+            chat_overlay: UnstyledTree::new(CHAT_OVERLAY_ROOT, "Chat options")
+                .without_layout_rounding(),
             serve: ServeView::new(),
             model_popup: UnstyledTree::new(MODEL_POPUP_ROOT, "Local model options")
                 .without_layout_rounding(),
@@ -1140,14 +1143,6 @@ impl App for AttuneGuiApp {
 
         self.build_sidebar(body_height);
         self.build_main_content(body_height, text_engine);
-        if self.conversations.overlay_open() {
-            self.conversations.build_overlay(
-                &mut self.tree,
-                menu_anchor,
-                self.viewport,
-                &self.tokens,
-            );
-        }
 
         if self.focused == Some(ID_MODELS_SCROLLBAR)
             && self.tree.bounds_of(ID_MODELS_SCROLLBAR).is_none()
@@ -1191,6 +1186,24 @@ impl App for AttuneGuiApp {
                 }
             }
         }
+        if self.conversations.overlay_open() {
+            let overlay_root = taffy::Style {
+                size: taffy::Size {
+                    width: taffy::Dimension::length(viewport.width as f32),
+                    height: taffy::Dimension::length(viewport.height as f32),
+                },
+                ..Default::default()
+            };
+            self.chat_overlay.begin_frame(overlay_root, self.focused);
+            self.conversations.build_overlay(
+                &mut self.chat_overlay,
+                &self.tree,
+                menu_anchor,
+                viewport,
+                &self.tokens,
+            );
+            self.chat_overlay.compute_layout(viewport);
+        }
         let profile_focus = if self.active_tab == Tab::Tune
             && self.tune.profiles_tab()
             && self.serve.owns_focus()
@@ -1221,6 +1234,11 @@ impl App for AttuneGuiApp {
     }
 
     fn hit_test(&self, point: Point) -> Option<NodeId> {
+        if self.conversations.overlay_open()
+            && let Some(id) = self.chat_overlay.hit_test(point)
+        {
+            return Some(id);
+        }
         if self.serve.popup_is_open()
             && let Some(id) = self.model_popup.hit_test(point)
         {
@@ -1235,6 +1253,11 @@ impl App for AttuneGuiApp {
     }
 
     fn cursor_for(&self, hovered: Option<NodeId>, _captured: bool) -> CursorIcon {
+        if self.conversations.overlay_open()
+            && hovered.is_some_and(|id| self.chat_overlay.bounds_of(id).is_some())
+        {
+            return self.chat_overlay.cursor_for(hovered);
+        }
         if self.serve.popup_is_open()
             && hovered.is_some_and(|id| self.model_popup.bounds_of(id).is_some())
         {
@@ -1278,6 +1301,9 @@ impl App for AttuneGuiApp {
                 self.model_popup.paint(cx, self.hovered);
             }
         }
+        if self.conversations.overlay_open() {
+            self.chat_overlay.paint(cx, self.hovered);
+        }
     }
 
     fn semantics(&self) -> Option<SemanticsTree> {
@@ -1296,6 +1322,24 @@ impl App for AttuneGuiApp {
                         .filter(|node| node.id != MODEL_POPUP_ROOT),
                 );
             }
+        }
+        if self.conversations.overlay_open() {
+            let overlay = self.chat_overlay.semantics_tree();
+            let children = overlay
+                .nodes
+                .iter()
+                .find(|node| node.id == CHAT_OVERLAY_ROOT)
+                .map(|node| node.children.clone())
+                .unwrap_or_default();
+            if let Some(root) = tree.nodes.iter_mut().find(|node| node.id == ID_ROOT) {
+                root.children.extend(children);
+            }
+            tree.nodes.extend(
+                overlay
+                    .nodes
+                    .into_iter()
+                    .filter(|node| node.id != CHAT_OVERLAY_ROOT),
+            );
         }
         Some(tree)
     }

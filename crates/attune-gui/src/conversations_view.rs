@@ -42,6 +42,9 @@ pub(crate) const BANNER_FORGET: NodeId = NodeId(829);
 pub(crate) const BANNER_SUMMARIZE: NodeId = NodeId(830);
 pub(crate) const CHAT_MENU: NodeId = NodeId(900);
 pub(crate) const MENU_DELETE: NodeId = NodeId(901);
+/// Root of the separate overlay tree that paints the chat menu and delete dialog
+/// above the conversation transcript.
+pub(crate) const CHAT_OVERLAY_ROOT: NodeId = NodeId(918);
 const CHAT_DIALOG_ROOT: NodeId = NodeId(910);
 const DIALOG_BACKDROP: NodeId = NodeId(911);
 pub(crate) const DELETE_DIALOG: NodeId = NodeId(912);
@@ -586,12 +589,14 @@ impl ConversationsView {
     pub fn build_overlay(
         &mut self,
         tree: &mut UnstyledTree,
+        main_tree: &UnstyledTree,
         menu_anchor: Option<Rect>,
         viewport: Size,
         t: &GeistTokens,
     ) {
         if let Some(session) = self.menu {
-            let Some(anchor) = menu_anchor.or_else(|| tree.bounds_of(delete_id(session))) else {
+            let Some(anchor) = menu_anchor.or_else(|| main_tree.bounds_of(delete_id(session)))
+            else {
                 return;
             };
             build_chat_menu(tree, &self.menu_delete, anchor, viewport, t);
