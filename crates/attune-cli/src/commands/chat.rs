@@ -8,7 +8,28 @@
 use std::io::{BufRead, IsTerminal, Write};
 
 use anyhow::Result;
-use attune_serve::{ChatClient, ChatDelta, ChatStats};
+use attune_serve::{ChatClient, ChatDelta, ChatStats, Thinking};
+
+/// `--think` values. A CLI-side mirror of [`Thinking`] because clap's
+/// `ValueEnum` derive must not leak into `attune-serve` (the library owns the
+/// request shape, not argument parsing). Omitting the flag means
+/// [`Thinking::Default`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ThinkMode {
+    /// Ask the model to think before answering.
+    On,
+    /// Ask the model to answer without thinking.
+    Off,
+}
+
+impl From<ThinkMode> for Thinking {
+    fn from(mode: ThinkMode) -> Self {
+        match mode {
+            ThinkMode::On => Thinking::On,
+            ThinkMode::Off => Thinking::Off,
+        }
+    }
+}
 
 /// Resolve `--api-key`, falling back to `ATTUNE_API_KEY`.
 ///
@@ -24,9 +45,15 @@ pub fn resolve_api_key(api_key: Option<&str>) -> Option<String> {
 }
 
 /// Entry point for `attune chat`.
-pub fn run(url: &str, api_key: Option<&str>, system: Option<&str>) -> Result<()> {
+pub fn run(
+    url: &str,
+    api_key: Option<&str>,
+    system: Option<&str>,
+    thinking: Thinking,
+) -> Result<()> {
     let api_key = resolve_api_key(api_key);
-    let mut client = ChatClient::new(url, api_key, system.map(str::to_string));
+    let mut client =
+        ChatClient::new(url, api_key, system.map(str::to_string)).with_thinking(thinking);
     chat_loop(&mut client)
 }
 

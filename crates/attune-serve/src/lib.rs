@@ -37,7 +37,8 @@ pub mod server;
 pub mod shutdown;
 
 pub use chat::{
-    parse_sse_line, ChatCancellation, ChatClient, ChatDelta, ChatStats, Message, SseEvent,
+    parse_sse_line, ChatCancellation, ChatClient, ChatDelta, ChatStats, Completion, Message,
+    SseEvent, Thinking,
 };
 pub use launcher::{
     fingerprint_of, fingerprint_of_gpu, launch, missing_model_size, plan_serve, prepare_profile,

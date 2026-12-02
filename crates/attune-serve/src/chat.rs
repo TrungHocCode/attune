@@ -128,11 +128,41 @@ pub enum ChatDelta<'a> {
     Text(&'a str),
 }
 
+/// Per-request thinking switch for chat templates that support one.
+///
+/// `Default` sends nothing, so the server keeps its own choice and requests
+/// are unchanged from before this switch existed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Thinking {
+    /// Leave the model's chat template alone.
+    #[default]
+    Default,
+    /// Ask the template to enable thinking.
+    On,
+    /// Ask the template to disable thinking.
+    Off,
+}
+
+/// The reply, its reasoning and the decode statistics from one complete request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Completion {
+    /// The visible reply. Empty is allowed when the model only produced reasoning.
+    pub text: String,
+    /// The reasoning text, or `""` when the server sent none.
+    pub reasoning: String,
+    /// Generated tokens, from `timings` or `usage.completion_tokens`.
+    pub tokens: u64,
+    /// Decode speed in tokens per second; 0 when only `usage` was available.
+    pub tokens_per_s: f64,
+}
+
 /// A streaming chat conversation with an OpenAI-compatible server.
 pub struct ChatClient {
     url: String,
     api_key: Option<String>,
     history: Vec<Message>,
+    thinking: Thinking,
     agent: Agent,
     cancelled: Arc<AtomicBool>,
 }
@@ -151,6 +181,47 @@ impl ChatCancellation {
     }
 }
 
+/// Build the OpenAI-shaped request body shared by streaming and complete calls.
+///
+/// `Default` thinking and absent `max_tokens`/`sampling` leave no trace, so the
+/// body matches what earlier versions sent.
+fn request_body(
+    messages: &[Message],
+    stream: bool,
+    thinking: Thinking,
+    max_tokens: Option<u32>,
+    sampling: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": "attune",
+        "stream": stream,
+        "messages": messages,
+    });
+    let Some(fields) = body.as_object_mut() else {
+        return body;
+    };
+    let enable_thinking = match thinking {
+        Thinking::Default => None,
+        Thinking::On => Some(true),
+        Thinking::Off => Some(false),
+    };
+    if let Some(enable) = enable_thinking {
+        fields.insert(
+            "chat_template_kwargs".to_string(),
+            serde_json::json!({ "enable_thinking": enable }),
+        );
+    }
+    if let Some(max_tokens) = max_tokens {
+        fields.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
+    }
+    if let Some(serde_json::Value::Object(extra)) = sampling {
+        for (key, value) in extra {
+            fields.insert(key.clone(), value.clone());
+        }
+    }
+    body
+}
+
 impl ChatClient {
     /// Create a client. `system` (when set) is kept as the first message and
     /// survives [`ChatClient::clear`].
@@ -166,9 +237,16 @@ impl ChatClient {
             url: url.into(),
             api_key,
             history,
+            thinking: Thinking::Default,
             agent: chat_agent(),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Set the per-request thinking switch (default: leave it to the model).
+    pub fn with_thinking(mut self, thinking: Thinking) -> Self {
+        self.thinking = thinking;
+        self
     }
 
     /// Restore the full conversation, including its system message if present.
@@ -256,12 +334,7 @@ impl ChatClient {
             role: "user".to_string(),
             content: user.to_string(),
         });
-        let body = serde_json::json!({
-            "model": "attune",
-            "stream": true,
-            "messages": messages,
-        })
-        .to_string();
+        let body = request_body(&messages, true, self.thinking, None, None).to_string();
 
         let endpoint = format!("{}/v1/chat/completions", self.url.trim_end_matches('/'));
         let mut request = self
@@ -374,13 +447,69 @@ impl ChatClient {
     /// same OpenAI-compatible shape as [`ChatClient::send`] but reads
     /// `choices[0].message.content` from a single JSON body instead of SSE.
     pub fn complete(&self, messages: &[Message]) -> Result<String, ServeError> {
-        let body = serde_json::json!({
-            "model": "attune",
-            "stream": false,
-            "messages": messages,
-        })
-        .to_string();
+        let body = request_body(messages, false, self.thinking, None, None).to_string();
+        let value = self.post_completion(&body)?;
+        value
+            .pointer("/choices/0/message/content")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| ServeError::Chat("server returned an empty summary".into()))
+    }
 
+    /// Send one complete request and return the reply, reasoning and decode stats.
+    ///
+    /// Unlike [`ChatClient::complete`], an empty reply is not an error: it is a
+    /// completion the eval scores as wrong, and a model that only produced
+    /// reasoning is exactly that case. `max_tokens` and the keys of `sampling`
+    /// are merged into the request body when given.
+    pub fn complete_with_stats(
+        &self,
+        messages: &[Message],
+        max_tokens: Option<u32>,
+        sampling: Option<&serde_json::Value>,
+    ) -> Result<Completion, ServeError> {
+        let body = request_body(messages, false, self.thinking, max_tokens, sampling).to_string();
+        let value = self.post_completion(&body)?;
+
+        let text = value
+            .pointer("/choices/0/message/content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let reasoning = value
+            .pointer("/choices/0/message/reasoning_content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let timings = value
+            .pointer("/timings/predicted_n")
+            .and_then(serde_json::Value::as_u64)
+            .zip(
+                value
+                    .pointer("/timings/predicted_per_second")
+                    .and_then(serde_json::Value::as_f64),
+            );
+        let (tokens, tokens_per_s) = match timings {
+            Some((tokens, tokens_per_s)) => (tokens, tokens_per_s),
+            None => (
+                value
+                    .pointer("/usage/completion_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                // Without timings there is no elapsed time to divide by.
+                0.0,
+            ),
+        };
+
+        Ok(Completion {
+            text: text.to_string(),
+            reasoning: reasoning.to_string(),
+            tokens,
+            tokens_per_s,
+        })
+    }
+
+    /// POST a complete-request body and parse the JSON response.
+    fn post_completion(&self, body: &str) -> Result<serde_json::Value, ServeError> {
         let endpoint = format!("{}/v1/chat/completions", self.url.trim_end_matches('/'));
         let mut request = self
             .agent
@@ -390,7 +519,7 @@ impl ChatClient {
             request = request.header("Authorization", format!("Bearer {key}"));
         }
         let response = request
-            .send(body.as_str())
+            .send(body)
             .map_err(|error| map_send_error(error, &self.url))?;
         let status = response.status().as_u16();
         let mut response = response;
@@ -404,14 +533,8 @@ impl ChatClient {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(ServeError::Chat("request cancelled".into()));
         }
-        let value: serde_json::Value = serde_json::from_str(&detail)
-            .map_err(|error| ServeError::Chat(format!("reading response: {error}")))?;
-        value
-            .pointer("/choices/0/message/content")
-            .and_then(serde_json::Value::as_str)
-            .filter(|text| !text.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| ServeError::Chat("server returned an empty summary".into()))
+        serde_json::from_str(&detail)
+            .map_err(|error| ServeError::Chat(format!("reading response: {error}")))
     }
 }
 

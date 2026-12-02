@@ -7,6 +7,7 @@ mod chat;
 mod detect;
 mod download;
 mod estimate;
+mod eval;
 mod model;
 mod recommend;
 mod run;
@@ -300,6 +301,37 @@ pub enum Command {
         /// System prompt sent before the conversation
         #[arg(long, value_name = "TEXT")]
         system: Option<String>,
+        /// Turn the model's thinking on or off for every request
+        /// (default: leave the model's own choice)
+        #[arg(long, value_enum, value_name = "MODE")]
+        think: Option<chat::ThinkMode>,
+    },
+    /// Measure a profile's answer quality on the bundled benchmark subsets
+    Eval {
+        /// Profile file, or the name of a profile saved in ~/.attune/profiles
+        #[arg(long, value_name = "PATH_OR_NAME", required_unless_present = "compare")]
+        profile: Option<String>,
+        /// Run the first 50/25/25/25 rows instead of the full set
+        #[arg(long)]
+        quick: bool,
+        /// Ask the model to think before answering (default: off)
+        #[arg(long)]
+        thinking: bool,
+        /// Benchmarks to run: mmlu_pro,gsm8k,math_500,ifeval (default: all)
+        #[arg(long, value_delimiter = ',', value_name = "LIST")]
+        only: Vec<eval::BenchmarkArg>,
+        /// Where to run: auto (the profile's device), cpu or gpu
+        #[arg(long, value_enum, default_value = "auto")]
+        device: tune::TuneDevice,
+        /// Download the profile's model without asking when it is missing
+        #[arg(long)]
+        yes: bool,
+        /// Print the result document as JSON instead of the summary table
+        #[arg(long)]
+        json: bool,
+        /// Show a table of saved runs instead of running
+        #[arg(long)]
+        compare: bool,
     },
     /// List catalog models that fit this machine (the canonical browser;
     /// `tune` without a model is the same thing)
@@ -565,7 +597,32 @@ pub fn dispatch(command: Command) -> Result<()> {
             url,
             api_key,
             system,
-        } => chat::run(&url, api_key.as_deref(), system.as_deref()),
+            think,
+        } => chat::run(
+            &url,
+            api_key.as_deref(),
+            system.as_deref(),
+            think.map(attune_serve::Thinking::from).unwrap_or_default(),
+        ),
+        Command::Eval {
+            profile,
+            quick,
+            thinking,
+            only,
+            device,
+            yes,
+            json,
+            compare,
+        } => eval::run(eval::EvalArgs {
+            profile,
+            quick,
+            thinking,
+            only,
+            device,
+            yes,
+            json,
+            compare,
+        }),
         Command::Run {
             model,
             quant,
@@ -895,6 +952,118 @@ mod tests {
             }
             _ => panic!("expected the estimate subcommand"),
         }
+    }
+
+    #[test]
+    fn chat_parses_the_think_flag() {
+        let cli = crate::Cli::try_parse_from(["attune", "chat", "--think", "off"])
+            .expect("chat --think off should parse");
+        match cli.command {
+            Command::Chat { think, .. } => {
+                let thinking = think.map(attune_serve::Thinking::from).unwrap_or_default();
+                assert_eq!(thinking, attune_serve::Thinking::Off);
+            }
+            _ => panic!("expected the chat subcommand"),
+        }
+
+        let cli = crate::Cli::try_parse_from(["attune", "chat"])
+            .expect("chat should parse without --think");
+        match cli.command {
+            Command::Chat { think, .. } => {
+                let thinking = think.map(attune_serve::Thinking::from).unwrap_or_default();
+                assert_eq!(thinking, attune_serve::Thinking::Default);
+            }
+            _ => panic!("expected the chat subcommand"),
+        }
+    }
+
+    #[test]
+    fn eval_parses_only_and_compare() {
+        let cli = crate::Cli::try_parse_from(["attune", "eval", "--compare"])
+            .expect("eval --compare should parse without a profile");
+        match cli.command {
+            Command::Eval {
+                profile,
+                compare,
+                only,
+                ..
+            } => {
+                assert_eq!(profile, None);
+                assert!(compare);
+                assert!(only.is_empty());
+            }
+            _ => panic!("expected the eval subcommand"),
+        }
+
+        let cli = crate::Cli::try_parse_from([
+            "attune",
+            "eval",
+            "--profile",
+            "qwen3-8b",
+            "--only",
+            "gsm8k,ifeval",
+        ])
+        .expect("eval --only should parse");
+        match cli.command {
+            Command::Eval { only, compare, .. } => {
+                assert!(!compare);
+                assert_eq!(
+                    only,
+                    vec![
+                        super::eval::BenchmarkArg::Gsm8k,
+                        super::eval::BenchmarkArg::Ifeval
+                    ]
+                );
+            }
+            _ => panic!("expected the eval subcommand"),
+        }
+    }
+
+    #[test]
+    fn eval_parses_quick_thinking_device_yes_and_json() {
+        let cli = crate::Cli::try_parse_from([
+            "attune",
+            "eval",
+            "--profile",
+            "qwen3-8b",
+            "--quick",
+            "--thinking",
+            "--device",
+            "cpu",
+            "--yes",
+            "--json",
+        ])
+        .expect("eval flags should parse");
+        match cli.command {
+            Command::Eval {
+                profile,
+                quick,
+                thinking,
+                device,
+                yes,
+                json,
+                compare,
+                ..
+            } => {
+                assert_eq!(profile.as_deref(), Some("qwen3-8b"));
+                assert!(quick);
+                assert!(thinking);
+                assert_eq!(device, super::tune::TuneDevice::Cpu);
+                assert!(yes);
+                assert!(json);
+                assert!(!compare);
+            }
+            _ => panic!("expected the eval subcommand"),
+        }
+    }
+
+    #[test]
+    fn eval_requires_a_profile_unless_compare_is_used() {
+        let error = crate::Cli::try_parse_from(["attune", "eval"])
+            .err()
+            .expect("profile is needed");
+        let text = error.to_string();
+        assert!(text.contains("--profile"), "{text}");
     }
 
     #[test]

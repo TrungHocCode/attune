@@ -16,6 +16,7 @@ crates/
   attune-profile/   # schema/validate/migrate — depends on NOTHING (keep it pure)
   attune-backend/   # Backend trait + llama_subprocess, llama.cpp build choice (setup --gpu) and GPU device pick; uses hal + estimate
   attune-serve/     # launcher/health/proxy, chat client, profiles by name; uses tune for GPU fingerprints
+  attune-eval/      # bundled benchmark subsets, scoring, eval runner + results; uses serve
   attune-cli/       # thin CLI, depends on all, no logic here
 catalog/   # publishers allow-list + built-in snapshot of the model catalog
 docs/ profiles/ models/ tests/ benches/
