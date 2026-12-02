@@ -10,12 +10,14 @@
 //! [`EVAL_VERSION`], because results across versions are not comparable.
 
 pub mod data;
+pub mod ifeval;
 pub mod score;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use data::{gsm8k, ifeval, math_500, mmlu_pro, GsmItem, IfevalItem, MathItem, McqItem};
+pub use ifeval::{check_ifeval, SUPPORTED_INSTRUCTION_IDS};
 pub use score::{
     extract_boxed, extract_choice, extract_number, gsm8k_prompt, math_equal, math_prompt,
     mmlu_prompt, normalize_math, numbers_equal,
@@ -80,6 +82,10 @@ impl Size {
 pub enum EvalError {
     #[error("invalid benchmark data: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("unsupported IFEval instruction id: {0}")]
+    UnsupportedInstruction(String),
+    #[error("invalid arguments for IFEval instruction {0}: {1}")]
+    BadArguments(String, String),
 }
 
 #[cfg(test)]
