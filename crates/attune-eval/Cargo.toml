@@ -7,8 +7,9 @@ description = "Bundled benchmark subsets, answer scoring and eval results for `a
 [dependencies]
 # The benchmark subsets are JSONL parsed with serde; `kwargs` in IFEval rows is
 # arbitrary JSON, so serde_json is needed. thiserror is the workspace error
-# convention for libraries (AGENTS.md §3.2). No HTTP or process deps here yet:
-# Task 4 adds attune-serve for the runner.
+# convention for libraries (AGENTS.md §3.2). attune-serve supplies the chat
+# client the runner drives (one complete request per question).
+attune-serve = { path = "../attune-serve" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

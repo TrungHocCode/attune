@@ -1,16 +1,23 @@
-//! attune-eval — bundled benchmark subsets and answer scoring for `attune eval`.
+//! attune-eval — bundled benchmark subsets, answer scoring and the eval runner
+//! behind `attune eval`.
 //!
-//! Public surface (Task 2 of the eval plan):
+//! Public surface:
 //! - [`data`] — the fixed MMLU-Pro / GSM8K / MATH-500 / IFEval subsets compiled
 //!   into the binary with `include_str!`;
 //! - [`score`] — pure answer extraction and comparison for the three
-//!   multiple-choice / numeric / symbolic benchmarks.
+//!   multiple-choice / numeric / symbolic benchmarks;
+//! - [`ifeval`] — the supported instruction checkers;
+//! - [`run`] — the sequential runner that drives a [`attune_serve::ChatClient`];
+//! - [`result`] — the `attune-eval-result/1` document plus save, load and the
+//!   newest-per-setup compare key.
 //!
 //! The data files in `data/` are frozen: changing them means a new
 //! [`EVAL_VERSION`], because results across versions are not comparable.
 
 pub mod data;
 pub mod ifeval;
+pub mod result;
+pub mod run;
 pub mod score;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +25,11 @@ use thiserror::Error;
 
 pub use data::{gsm8k, ifeval, math_500, mmlu_pro, GsmItem, IfevalItem, MathItem, McqItem};
 pub use ifeval::{check_ifeval, SUPPORTED_INSTRUCTION_IDS};
+pub use result::{
+    latest_per_setup, load_results, load_results_with_warnings, save_result, utc_datetime,
+    BenchResult, EvalResult, LoadedResults, QuestionRecord, RunMeta, RESULT_SCHEMA,
+};
+pub use run::{run_eval, EvalOptions, Progress, MAX_CONSECUTIVE_ERRORS};
 pub use score::{
     extract_boxed, extract_choice, extract_number, gsm8k_prompt, math_equal, math_prompt,
     mmlu_prompt, normalize_math, numbers_equal,
@@ -77,11 +89,19 @@ impl Size {
     }
 }
 
-/// Errors from loading bundled data or parsing results.
+/// Errors from bundled data, result files and scoring.
 #[derive(Debug, Error)]
 pub enum EvalError {
     #[error("invalid benchmark data: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("cannot access `{path}`: {source}")]
+    Io {
+        /// File or directory that failed.
+        path: String,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
     #[error("unsupported IFEval instruction id: {0}")]
     UnsupportedInstruction(String),
     #[error("invalid arguments for IFEval instruction {0}: {1}")]

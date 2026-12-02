@@ -500,6 +500,7 @@ dependencies = [
  "attune-backend",
  "attune-bench",
  "attune-estimate",
+ "attune-eval",
  "attune-fetch",
  "attune-hal",
  "attune-profile",
@@ -525,6 +526,7 @@ dependencies = [
 name = "attune-eval"
 version = "0.7.1"
 dependencies = [
+ "attune-serve",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
