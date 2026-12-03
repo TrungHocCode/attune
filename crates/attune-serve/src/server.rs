@@ -652,11 +652,17 @@ mod tests {
 
     #[test]
     fn a_dead_upstream_becomes_502_and_the_proxy_keeps_serving() {
-        let dead_port = {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a port");
-            listener.local_addr().expect("local addr").port()
-        };
-        // The listener is dropped here, so connecting to `dead_port` is refused.
+        // An upstream that accepts and closes every connection at once. The
+        // port stays bound for the whole test: a freed port can be taken by a
+        // stub in a parallel test that never answers, which hung this test on
+        // Windows CI (#166).
+        let dead = TcpListener::bind("127.0.0.1:0").expect("bind dead upstream");
+        let dead_port = dead.local_addr().expect("local addr").port();
+        std::thread::spawn(move || {
+            for connection in dead.incoming() {
+                drop(connection);
+            }
+        });
         let proxy = TestProxy::start(&format!("http://127.0.0.1:{dead_port}"));
 
         let request = post_request(
