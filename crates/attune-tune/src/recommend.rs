@@ -124,6 +124,11 @@ pub struct RecommendRow {
     /// model. Display only: ranking never reads them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reported_scores: Option<ModelScores>,
+    /// Decode rate measured in the user's own chats with a saved profile for
+    /// this file, when one exists. Display only: ranking never reads it, so
+    /// `decode_tps` stays the prediction and JSON keeps both numbers apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured_decode_tps: Option<f64>,
 }
 
 /// Inputs that are not per model.
@@ -246,6 +251,7 @@ fn catalog_row(
         n_layers: Some(offload_layers(model.arch.n_layer)),
         active_params,
         reported_scores: None,
+        measured_decode_tps: None,
     }
 }
 
@@ -374,6 +380,7 @@ fn gpu_row(
         n_layers: Some(offloadable),
         active_params,
         reported_scores: None,
+        measured_decode_tps: None,
     })
 }
 

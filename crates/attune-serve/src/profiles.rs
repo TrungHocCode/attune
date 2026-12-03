@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use attune_profile::MeasuredPerformance;
+use attune_profile::{MeasuredPerformance, Profile};
 
 use crate::ServeError;
 
@@ -56,6 +56,41 @@ pub fn resolve_profile(arg: &str) -> Result<PathBuf, ServeError> {
     })
 }
 
+/// Every readable profile in `dir`, paired with its file path.
+///
+/// A missing directory, an unreadable entry or a document that does not parse
+/// is skipped rather than failing the whole scan: callers use this for
+/// display-only data, so one hand-edited profile must not hide the rest.
+fn read_profiles_in(dir: &Path) -> Vec<(PathBuf, Profile)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut profiles = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(profile) = Profile::from_json_str(&text) else {
+            continue;
+        };
+        profiles.push((path, profile));
+    }
+    profiles
+}
+
+/// Every saved profile in `~/.attune/profiles` (`*.json`), newest first is not
+/// guaranteed; callers that need recency compare `measured_at` themselves.
+///
+/// Returns an empty list when the home directory or profile directory cannot
+/// be reached, so `recommend`/`tune` still work on a bare machine.
+pub fn saved_profiles() -> Vec<(PathBuf, Profile)> {
+    profiles_dir().map_or_else(|_| Vec::new(), |dir| read_profiles_in(&dir))
+}
+
 /// Persist proxy-measured numbers into an existing profile (#12).
 ///
 /// The document is updated through [`serde_json::Value`] rather than parsed
@@ -99,6 +134,34 @@ pub fn record_measured(path: &Path, measured: &MeasuredPerformance) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_profiles_in_skips_bad_and_non_json_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "attune-read-profiles-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut good = Profile::default();
+        good.name = "fast".to_string();
+        std::fs::write(dir.join("fast.json"), good.to_json_string().expect("json"))
+            .expect("write good");
+        std::fs::write(dir.join("broken.json"), b"{ not json").expect("write broken");
+        std::fs::write(dir.join("notes.txt"), b"ignore me").expect("write text");
+
+        let found = read_profiles_in(&dir);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, dir.join("fast.json"));
+        assert_eq!(found[0].1.name, "fast");
+
+        // A missing directory is empty, not an error.
+        assert!(read_profiles_in(&dir.join("missing")).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn record_measured_is_additive_and_keeps_unknown_keys() {

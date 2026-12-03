@@ -50,7 +50,7 @@ pub use measure::{
     measure_server_e2e, ServerE2eResult, ServerMeasureConfig, SERVER_LOAD_TIMEOUT,
     SERVER_REQUEST_TIMEOUT,
 };
-pub use profiles::{profiles_dir, record_measured, resolve_profile};
+pub use profiles::{profiles_dir, record_measured, resolve_profile, saved_profiles};
 pub use server::{check_listen, Proxy, ProxyConfig};
 pub use shutdown::{install_shutdown, ShutdownSignal};
 
