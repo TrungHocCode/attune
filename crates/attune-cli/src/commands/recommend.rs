@@ -3,11 +3,13 @@
 //! [`attune_tune::recommend`]; this module only renders it.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use anyhow::{anyhow, Result};
 use attune_estimate::model::registry::{load_catalog, Catalog};
 use attune_estimate::model::scores::builtin_scores;
 use attune_estimate::{HwInputs, Quant};
+use attune_profile::Profile;
 use attune_tune::recommend::{recommend, RecommendOptions, RecommendRow, Verdict};
 use attune_tune::{Device, GpuTarget};
 
@@ -19,6 +21,8 @@ const GEN_TOKENS: u64 = 128;
 const EXTRA_PER_TIER: usize = 2;
 /// Why a score is not a fair head-to-head: each publisher ran its own setup.
 pub const SCORES_FOOTER: &str = "Scores are reported by each publisher for the full-precision model; test setups differ, so treat small gaps as noise.";
+/// Explains the `*` after a measured Speed cell.
+pub const MEASURED_FOOTER: &str = "* measured in your own chats with a saved profile";
 
 /// Parse `--max-ram` (`4G`, `4GB`, `512M`; decimal units).
 pub fn parse_size(input: &str) -> Result<f64> {
@@ -60,6 +64,38 @@ pub fn recommend_report(
         min_params: min_params.unwrap_or(0),
     };
     recommend(&catalog.models, hw, &opts)
+}
+
+/// The newest measured decode rate for `row` from the user's saved profiles.
+///
+/// A profile matches only when it was measured for the same catalog file
+/// (same model id + quant) and on the same device path: a GPU run
+/// (`n_gpu_layers > 0`) is not comparable with a CPU-row prediction and vice
+/// versa. Profiles without a measurement never match.
+fn measured_for(
+    row: &RecommendRow,
+    catalog: &Catalog,
+    profiles: &[(std::path::PathBuf, Profile)],
+) -> Option<f64> {
+    let catalog_file = catalog.find(&row.model_id).ok()?.file_for(row.quant)?;
+    let catalog_name = Path::new(&catalog_file.file).file_name()?.to_str()?;
+    let row_on_gpu = row.gpu_layers.is_some();
+    profiles
+        .iter()
+        .filter_map(|(_, profile)| {
+            let source = profile.model.source.as_ref()?;
+            let source_name = Path::new(&source.file).file_name()?.to_str()?;
+            if source_name != catalog_name {
+                return None;
+            }
+            if (profile.load_config.n_gpu_layers > 0) != row_on_gpu {
+                return None;
+            }
+            let measured = profile.measured_performance.as_ref()?;
+            Some((measured.measured_at, measured.tok_s))
+        })
+        .max_by_key(|(measured_at, _)| *measured_at)
+        .map(|(_, tok_s)| tok_s)
 }
 
 fn gb(bytes: f64) -> String {
@@ -163,6 +199,7 @@ pub fn render_recommend(
         "Model", "Quant", "Download", "RAM", "Speed", "First reply", "MMLU-Pro", "Runs on",
     );
     let mut shown_per_tier = [0_usize; 4];
+    let mut any_measured_shown = false;
     for row in rows {
         let slot = &mut shown_per_tier[row.tier as usize];
         if !all && !row.pick {
@@ -178,14 +215,23 @@ pub fn render_recommend(
         } else {
             ' '
         };
+        // The `*` (or its alignment space) sits inside the Speed cell so every
+        // later column lines up whether or not this row has a measurement.
+        let (speed, star) = match row.measured_decode_tps {
+            Some(tok_s) => {
+                any_measured_shown = true;
+                (tok_s, '*')
+            }
+            None => (row.decode_tps, ' '),
+        };
         let _ = writeln!(
             out,
-            "{mark} {} {:<7} {:>9} {:>8} {:>6.1} tok/s {:>10.1} s {:>9}  {:<14} {}",
+            "{mark} {} {:<7} {:>9} {:>8} {:>6.1} tok/s{star} {:>10.1} s {:>9}  {:<14} {}",
             model_cell(&row.display),
             row.quant.as_str(),
             gb(row.download_bytes as f64),
             gb(row.ram_bytes as f64),
-            row.decode_tps,
+            speed,
             row.ttft_ms / 1000.0,
             mmlu_pro_cell(row),
             runs_on(row),
@@ -193,6 +239,9 @@ pub fn render_recommend(
         );
     }
     let _ = writeln!(out);
+    if any_measured_shown {
+        let _ = writeln!(out, "{MEASURED_FOOTER}");
+    }
     let _ = writeln!(out, "{SCORES_FOOTER}");
     let _ = writeln!(out);
     match rows.iter().find(|r| r.star) {
@@ -216,7 +265,7 @@ pub fn render_recommend(
     }
     let _ = writeln!(
         out,
-        "★ recommended · • best of its size · speed is limited by memory bandwidth, so smaller files are faster.\nPredictions are uncalibrated (about ±25%); `attune bench --model <file> --save` then `--calibrate` tightens them."
+        "★ recommended · • best of its size · speed is limited by memory bandwidth, so smaller files are faster.\nPredictions are uncalibrated (about ±25%); real chat usually runs 10–15% below the predicted speed. `attune bench --model <file> --save` then `--calibrate` tightens them."
     );
     if rows.iter().any(|row| row.gpu_layers.is_some()) {
         let _ = writeln!(
@@ -257,8 +306,11 @@ pub fn run(
     // Display only: ranking above never sees the scores, and a model with no
     // entry keeps `None` (JSON omits it, the table shows `—`).
     let scores = builtin_scores();
+    let profiles = attune_serve::profiles::saved_profiles();
     for row in &mut rows {
         row.reported_scores = scores.get(&row.model_id).cloned();
+        let measured = measured_for(row, &loaded.catalog, &profiles);
+        row.measured_decode_tps = measured;
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -288,6 +340,7 @@ mod tests {
     use attune_estimate::model::registry::{parse_catalog, SNAPSHOT};
     use attune_estimate::model::scores::{ModelScores, Score};
     use attune_estimate::Quant;
+    use attune_profile::MeasuredPerformance;
     use attune_tune::recommend::Tier;
 
     fn hw() -> HwInputs {
@@ -329,6 +382,10 @@ mod tests {
         assert!(text.lines().any(|line| line.starts_with('★')), "{text}");
         assert!(text.contains("Next: attune run"), "{text}");
         assert!(text.contains("uncalibrated"), "{text}");
+        assert!(
+            text.contains("real chat usually runs 10–15% below the predicted speed"),
+            "{text}"
+        );
         assert!(
             text.contains("catalog built-in, offline 2026-11-26"),
             "{text}"
@@ -462,6 +519,7 @@ mod tests {
                 n_layers: None,
                 active_params: None,
                 reported_scores: None,
+                measured_decode_tps: None,
             }
         }
 
@@ -520,6 +578,7 @@ mod tests {
             n_layers,
             active_params: None,
             reported_scores: None,
+            measured_decode_tps: None,
         }
     }
 
@@ -631,5 +690,159 @@ mod tests {
 
         let alone = serde_json::to_string(&plain).expect("serialize");
         assert!(!alone.contains("reported_scores"), "{alone}");
+    }
+
+    fn catalog_file_name() -> String {
+        snapshot()
+            .find("qwen3-4b-instruct-2507")
+            .expect("id")
+            .file_for(Quant::Q4_K_M)
+            .expect("file")
+            .file
+            .clone()
+    }
+
+    fn saved_profile(
+        name: &str,
+        file: &str,
+        tok_s: Option<f64>,
+        measured_at: u64,
+        gpu_layers: u32,
+    ) -> (std::path::PathBuf, Profile) {
+        let mut profile = Profile::default();
+        profile.name = name.to_string();
+        profile.model.source = Some(attune_profile::ModelSource {
+            repo: "org/repo".to_string(),
+            file: file.to_string(),
+            revision: "rev".to_string(),
+            sha256: "a".repeat(64),
+            size: 1,
+        });
+        profile.load_config.n_gpu_layers = gpu_layers;
+        profile.measured_performance = tok_s.map(|tok_s| MeasuredPerformance {
+            tok_s,
+            ttft_ms: 1.0,
+            tpot_ms: 1.0,
+            samples: 1,
+            source: "chat".to_string(),
+            measured_at,
+        });
+        (std::path::PathBuf::from(format!("{name}.json")), profile)
+    }
+
+    #[test]
+    fn measured_for_matches_the_catalog_file_and_device_then_keeps_newest() {
+        let catalog = snapshot();
+        let file = catalog_file_name();
+        let row = row_for("cpu", None, Some(32));
+        let profiles = vec![
+            saved_profile("old", &file, Some(40.0), 100, 0),
+            saved_profile("newest", &file, Some(48.7), 300, 0),
+            saved_profile("gpu", &file, Some(99.0), 400, 20),
+            saved_profile("other-file", "other.gguf", Some(11.0), 500, 0),
+            saved_profile("unmeasured", &file, None, 600, 0),
+        ];
+        let measured = measured_for(&row, &catalog, &profiles).expect("cpu match");
+        assert!((measured - 48.7).abs() < 1e-9, "{measured}");
+
+        // A GPU row only matches a profile that ran on the GPU path.
+        let gpu_row = row_for("gpu", Some(37), Some(37));
+        let measured = measured_for(&gpu_row, &catalog, &profiles).expect("gpu match");
+        assert!((measured - 99.0).abs() < 1e-9, "{measured}");
+
+        assert!(measured_for(&row, &catalog, &[]).is_none());
+    }
+
+    #[test]
+    fn measured_for_ignores_a_quant_without_the_same_file() {
+        let catalog = snapshot();
+        let row = row_for("cpu", None, Some(32));
+        // Right model, wrong file name.
+        let profiles = vec![saved_profile(
+            "wrong-file",
+            "Qwen_Qwen3-4B-Instruct-2507-Q8_0.gguf",
+            Some(30.0),
+            100,
+            0,
+        )];
+        assert!(measured_for(&row, &catalog, &profiles).is_none());
+    }
+
+    #[test]
+    fn table_shows_measured_speed_with_star_and_keeps_columns_aligned() {
+        let mut measured = row_for("cpu", None, Some(32));
+        measured.display = "Measured 4B".to_string();
+        measured.measured_decode_tps = Some(48.7);
+        let mut plain = row_for("cpu", None, Some(32));
+        plain.display = "Plain 4B".to_string();
+        plain.pick = false;
+        plain.star = false;
+
+        let text = render_recommend(
+            &[measured, plain],
+            hw(),
+            9e9,
+            true,
+            "cached 2026-11-26",
+            true,
+            None,
+        );
+        let rows: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(" tok/s"))
+            .collect();
+        assert_eq!(rows.len(), 2, "{text}");
+        assert!(rows[0].contains("48.7 tok/s*"), "{text}");
+        assert!(!rows[1].contains("tok/s*"), "{text}");
+        // The `*` sits inside the Speed cell, so the next column starts at the
+        // same offset whether or not the row was measured.
+        // Count chars, not bytes: the `★` mark is 3 bytes but one column.
+        let next_col = |line: &str| {
+            let end = line.find(" tok/s").expect("speed") + " tok/s".len();
+            line[..end].chars().count() + 1
+        };
+        assert_eq!(next_col(rows[0]), next_col(rows[1]), "{text}");
+        assert!(text.contains(MEASURED_FOOTER), "{text}");
+    }
+
+    #[test]
+    fn measured_footer_only_when_a_measured_row_is_shown() {
+        let mut hidden = row_for("cpu", None, Some(32));
+        hidden.pick = false;
+        hidden.star = false;
+        hidden.measured_decode_tps = Some(9.9);
+        let mut first = hidden.clone();
+        first.display = "first".to_string();
+        first.measured_decode_tps = None;
+        let mut second = hidden.clone();
+        second.display = "second".to_string();
+        second.measured_decode_tps = None;
+        let rows = [first, second, hidden];
+
+        // The only measured row is past the two extra rows per tier.
+        let default = render_recommend(&rows, hw(), 9e9, true, "cached", false, None);
+        assert!(!default.contains(MEASURED_FOOTER), "{default}");
+        let all = render_recommend(&rows, hw(), 9e9, true, "cached", true, None);
+        assert!(all.contains(MEASURED_FOOTER), "{all}");
+
+        let plain = row_for("cpu", None, Some(32));
+        let text = render_recommend(&[plain], hw(), 9e9, true, "cached", true, None);
+        assert!(!text.contains(MEASURED_FOOTER), "{text}");
+    }
+
+    #[test]
+    fn json_adds_measured_decode_tps_only_when_present() {
+        let mut measured = row_for("cpu", None, Some(32));
+        measured.measured_decode_tps = Some(48.7);
+        let plain = row_for("cpu", None, Some(32));
+
+        let json = serde_json::to_string(&[&measured, &plain]).expect("serialize");
+        assert_eq!(json.matches("\"measured_decode_tps\"").count(), 1, "{json}");
+        assert!(json.contains("\"measured_decode_tps\":48.7"), "{json}");
+        // `decode_tps` stays the prediction.
+        assert!(json.contains("\"decode_tps\":20.0"), "{json}");
+
+        let alone = serde_json::to_string(&plain).expect("serialize");
+        assert!(!alone.contains("measured_decode_tps"), "{alone}");
     }
 }

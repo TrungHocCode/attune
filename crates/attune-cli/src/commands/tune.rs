@@ -29,7 +29,7 @@ use attune_estimate::{
 };
 use attune_hal::cpu::{theoretical_fp32_gflops, BASELINE_CLOCK_GHZ};
 use attune_hal::{GpuDevice, HardwareInfo};
-use attune_profile::Profile;
+use attune_profile::{MeasuredPerformance, Profile};
 use attune_tune::export::hardware_fingerprint_with_gpu;
 use attune_tune::ProfileInputs;
 use attune_tune::{
@@ -526,6 +526,55 @@ fn format_params(params: u64) -> String {
     }
 }
 
+/// The file name of `value`, or `None` when it names no file.
+fn file_name_of(value: &str) -> Option<String> {
+    Path::new(value)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+/// The newest saved-profile measurement for the file `tune` resolved to.
+///
+/// A profile matches when its `model.source.file` or `model.path` file name is
+/// one of the names the tune resolution carries: the catalog source file, the
+/// portable `model.path`, or the local GGUF path in `label`. Manual `--params`
+/// has no file, so it never matches. `measured_at` breaks ties: the most
+/// recent chat measurement wins.
+fn measured_for_model<'a>(
+    resolution: &ModelResolution,
+    profiles: &'a [(PathBuf, Profile)],
+) -> Option<(&'a Profile, &'a MeasuredPerformance)> {
+    let mut wanted: Vec<String> = Vec::new();
+    if let Some(source) = resolution.source.as_ref() {
+        wanted.extend(file_name_of(&source.file));
+    }
+    for path in [
+        resolution.model_path.as_deref(),
+        Some(resolution.label.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        wanted.extend(file_name_of(path));
+    }
+    profiles
+        .iter()
+        .filter_map(|(_, profile)| {
+            let measured = profile.measured_performance.as_ref()?;
+            let matches_source = profile
+                .model
+                .source
+                .as_ref()
+                .and_then(|source| file_name_of(&source.file))
+                .is_some_and(|name| wanted.contains(&name));
+            let matches_path =
+                file_name_of(&profile.model.path).is_some_and(|name| wanted.contains(&name));
+            (matches_source || matches_path).then_some((measured.measured_at, profile, measured))
+        })
+        .max_by_key(|(measured_at, _, _)| *measured_at)
+        .map(|(_, profile, measured)| (profile, measured))
+}
+
 /// GPU-column value: `<n_gpu_layers>/<offloadable layers>` for GPU rows, `-`
 /// for CPU. The denominator is `n_layers + 1` because llama.cpp can offload
 /// the output layer too, so a full offload reads `37/37`, not `37/36`.
@@ -645,6 +694,7 @@ fn push_vram_margins(
 ///
 /// Without `verbose` only the top [`TOP_CONFIGS`] rows are shown and the score
 /// column is omitted, so a newcomer sees the useful part first.
+#[allow(clippy::too_many_arguments)]
 fn render_table(
     report: &TuneReport,
     resolution: &ModelResolution,
@@ -653,6 +703,7 @@ fn render_table(
     n_layers: Option<u32>,
     estimates: Option<&[RankedConfig]>,
     verbose: bool,
+    measured: Option<(&str, f64)>,
 ) -> String {
     let mut out = String::new();
     let arch = resolution.arch.map_or("unknown", |arch| arch.name);
@@ -707,6 +758,13 @@ fn render_table(
             out,
             "Context: {} tokens ({qualifier}; {} used for ranking)",
             context.n_ctx, context.ranking_n_ctx,
+        );
+    }
+    if let Some((profile, measured_tps)) = measured {
+        let predicted = report.configs.first().map_or(0.0, |best| best.decode_tps);
+        let _ = writeln!(
+            out,
+            "Measured in chat: {measured_tps:.1} tok/s with saved profile {profile} (this tune predicts {predicted:.1} tok/s)"
         );
     }
     // One eta pair was fitted once and applied to every config, so the first
@@ -907,6 +965,10 @@ fn render_table(
             );
         }
     }
+    let _ = writeln!(
+        out,
+        "Real chat usually runs 10–15% below the predicted speed."
+    );
     if shown < total {
         let _ = writeln!(
             out,
@@ -1064,6 +1126,7 @@ fn render_human(
     pruned: &[(TuneConfig, PruneReason)],
     cap_from_expand: usize,
     verbose: bool,
+    measured: Option<(&str, f64)>,
 ) -> String {
     let mut out = String::new();
     if verbose {
@@ -1077,6 +1140,7 @@ fn render_human(
         n_layers,
         estimates,
         verbose,
+        measured,
     ));
     out
 }
@@ -1706,6 +1770,9 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
         return Ok(());
     }
 
+    let saved_profiles = attune_serve::profiles::saved_profiles();
+    let measured = measured_for_model(&resolution, &saved_profiles)
+        .map(|(entry, numbers)| (entry.name.as_str(), numbers.tok_s));
     print!(
         "{}",
         render_human(
@@ -1718,6 +1785,7 @@ pub fn run(options: TuneOptions<'_>) -> Result<()> {
             &pruned,
             cap_from_expand,
             verbose,
+            measured,
         )
     );
     if let (Some(path), Some(_)) = (save, profile.as_ref()) {
@@ -1962,9 +2030,101 @@ mod tests {
     fn table_reports_the_chosen_window_and_the_ranking_window() {
         let report = report_for("m").with_context(ContextPlan::new(2_048, 16_384));
         let res = resolution("m", None);
-        let text = render_human(&report, &res, false, None, None, None, &[], 0, false);
+        let text = render_human(&report, &res, false, None, None, None, &[], 0, false, None);
         assert!(
             text.contains("Context: 16384 tokens (fits; 2048 used for ranking)"),
+            "{text}"
+        );
+    }
+
+    fn measured_profile(
+        name: &str,
+        path: &str,
+        tok_s: f64,
+        measured_at: u64,
+    ) -> (PathBuf, Profile) {
+        let mut profile = Profile::default();
+        profile.name = name.to_string();
+        profile.model.path = path.to_string();
+        profile.measured_performance = Some(MeasuredPerformance {
+            tok_s,
+            ttft_ms: 1.0,
+            tpot_ms: 1.0,
+            samples: 2,
+            source: "chat".to_string(),
+            measured_at,
+        });
+        (PathBuf::from(format!("{name}.json")), profile)
+    }
+
+    #[test]
+    fn measured_model_line_uses_the_newest_profile_for_the_same_file() {
+        let mut res = resolution("m", None);
+        res.model_path = Some("~/.attune/models/org/model.gguf".to_string());
+        let profiles = vec![
+            measured_profile("old", "~/.attune/models/org/model.gguf", 40.0, 100),
+            measured_profile("newest", "~/.attune/models/org/model.gguf", 48.7, 300),
+            measured_profile("other", "~/.attune/models/org/other.gguf", 99.0, 400),
+        ];
+        let (profile, measured) = measured_for_model(&res, &profiles).expect("match");
+        assert_eq!(profile.name, "newest");
+        assert!((measured.tok_s - 48.7).abs() < 1e-9);
+
+        // A catalog profile matches through model.source.file too.
+        let mut source_res = resolution("m", None);
+        source_res.source = Some(attune_profile::ModelSource {
+            repo: "org/repo".to_string(),
+            file: "model.gguf".to_string(),
+            revision: "rev".to_string(),
+            sha256: "a".repeat(64),
+            size: 1,
+        });
+        assert_eq!(
+            measured_for_model(&source_res, &profiles)
+                .expect("source match")
+                .0
+                .name,
+            "newest"
+        );
+
+        // Manual --params names no file, so no saved profile matches.
+        assert!(measured_for_model(&resolution("4B", None), &profiles).is_none());
+    }
+
+    #[test]
+    fn measured_line_sits_after_context_and_names_the_prediction() {
+        let report = report_for("m").with_context(ContextPlan::new(2_048, 16_384));
+        let res = resolution("m", None);
+        let text = render_human(
+            &report,
+            &res,
+            false,
+            None,
+            None,
+            None,
+            &[],
+            0,
+            false,
+            Some(("fast", 48.7)),
+        );
+        let context = text.find("Context:").expect("context line");
+        let measured = text
+            .find(
+                "Measured in chat: 48.7 tok/s with saved profile fast (this tune predicts 100.0 tok/s)",
+            )
+            .expect("measured line");
+        assert!(context < measured, "{text}");
+    }
+
+    #[test]
+    fn table_notes_real_chat_runs_below_the_prediction() {
+        let report = report_for("m");
+        let res = resolution("m", None);
+        let text = render_human(&report, &res, false, None, None, None, &[], 0, false, None);
+        assert_eq!(
+            text.matches("Real chat usually runs 10–15% below the predicted speed.")
+                .count(),
+            1,
             "{text}"
         );
     }
@@ -1990,6 +2150,7 @@ mod tests {
             &[],
             0,
             false,
+            None,
         );
         assert!(
             text.contains(
@@ -2227,7 +2388,18 @@ mod tests {
     fn table_legend_explains_gpu_stars_ttft_and_kv() {
         let report = gpu_report_for("m");
         let res = resolution("m", None);
-        let text = render_human(&report, &res, false, None, Some(36), None, &[], 0, false);
+        let text = render_human(
+            &report,
+            &res,
+            false,
+            None,
+            Some(36),
+            None,
+            &[],
+            0,
+            false,
+            None,
+        );
         assert!(text.contains("GPU x/y:"), "{text}");
         assert!(text.contains("offloadable layers"), "{text}");
         assert!(text.contains("Stars: one *"), "{text}");
@@ -2242,7 +2414,7 @@ mod tests {
     fn default_table_hides_score_and_prune_line_and_caps_rows() {
         let report = report_with(7);
         let res = resolution("m", None);
-        let text = render_human(&report, &res, false, None, None, None, &[], 0, false);
+        let text = render_human(&report, &res, false, None, None, None, &[], 0, false, None);
         assert!(!text.contains(" Score"), "{text}");
         assert!(!text.contains("pruned"), "{text}");
         assert_eq!(row_count(&text), TOP_CONFIGS, "{text}");
@@ -2257,7 +2429,9 @@ mod tests {
             TuneConfig::new(Quant::Q4_K_M, 2048, 4, 512, Quant::Fp16),
             PruneReason::Oom,
         )];
-        let text = render_human(&report, &res, false, None, None, None, &pruned, 2, true);
+        let text = render_human(
+            &report, &res, false, None, None, None, &pruned, 2, true, None,
+        );
         assert!(text.contains(" Score"), "{text}");
         assert!(text.contains("pruned 3 (1 OOM"), "{text}");
         assert_eq!(row_count(&text), 7, "{text}");
@@ -2285,6 +2459,7 @@ mod tests {
             &[],
             0,
             true,
+            None,
         );
         assert!(text.contains("VRAM fit (free"), "{text}");
         assert!(text.contains("− "), "{text}");
