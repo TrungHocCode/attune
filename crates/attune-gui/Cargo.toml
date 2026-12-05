@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 # UICraft v0.1.0 provides the native desktop runtime and UI primitives.
-uicraft = { git = "https://github.com/Nghiathan13/uicraft", rev = "7510b482bbcb97aff098e1903b8942bdb92b7f86", features = ["native-dialogs"] }
+uicraft = { git = "https://github.com/Nghiathan13/uicraft", rev = "ee38d211ba05a4fc34d513b0985a1b8f341038a7", features = ["native-dialogs"] }
 
 attune-hal = { path = "../attune-hal" }
 attune-fetch = { path = "../attune-fetch" }
