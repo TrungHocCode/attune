@@ -638,6 +638,77 @@ fn summarize_stores_the_summary_and_sends_it_as_a_system_message() {
     worker.join().unwrap();
 }
 
+#[test]
+fn assistant_markdown_is_painted_as_rich_text() {
+    let mut harness = transcript_harness(vec![
+        attune_serve::Message {
+            role: "user".into(),
+            content: "Question".into(),
+        },
+        attune_serve::Message {
+            role: "assistant".into(),
+            content: "# Title\n\n**bold** text".into(),
+        },
+    ]);
+    let scene = harness
+        .paint_window_scene(WindowId::PRIMARY)
+        .expect("scene");
+    let mut found_bold = false;
+    for command in scene.commands() {
+        match command {
+            DrawCmd::DrawRichText { runs, .. } => {
+                for run in runs {
+                    assert!(!run.text.contains("**"), "raw markdown leaked into {run:?}");
+                    if run.text == "bold" {
+                        assert!(run.style.effective_weight() >= 600);
+                        found_bold = true;
+                    }
+                }
+            }
+            DrawCmd::DrawText { text, .. } => {
+                assert!(!text.contains("**"), "raw markdown leaked into {text:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(found_bold, "bold markdown run was not painted");
+}
+
+#[test]
+fn user_messages_are_still_painted_literally() {
+    let mut harness = transcript_harness(vec![attune_serve::Message {
+        role: "user".into(),
+        content: "**x**".into(),
+    }]);
+    let scene = harness
+        .paint_window_scene(WindowId::PRIMARY)
+        .expect("scene");
+    let drawn = scene
+        .commands()
+        .iter()
+        .any(|command| matches!(command, DrawCmd::DrawText { text, .. } if text == "**x**"));
+    assert!(drawn, "user message should keep its literal text");
+}
+
+fn transcript_harness(messages: Vec<attune_serve::Message>) -> TestHarness<AttuneGuiApp> {
+    let mut app = AttuneGuiApp::new();
+    app.set_active_tab(Tab::Conversations);
+    let mut sessions = Sessions::local();
+    sessions.entries = vec![Conversation {
+        messages,
+        ..Conversation::default()
+    }];
+    sessions.active = 0;
+    app.conversations.sessions = sessions;
+    TestHarness::new(
+        app,
+        Size {
+            width: 760.0,
+            height: 480.0,
+        },
+    )
+}
+
 fn context_conversation() -> Conversation {
     let messages = [
         ("First question", "First answer"),

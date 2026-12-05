@@ -8,6 +8,7 @@ mod conversation_sessions;
 mod conversations_tests;
 mod conversations_view;
 mod hardware_view;
+mod markdown;
 mod models_view;
 mod serve_view;
 mod tune_jobs;
