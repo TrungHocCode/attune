@@ -1,6 +1,6 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-12-04T04:25:48Z",
+  "generated_at": "2026-12-05T12:05:23Z",
   "llama_cpp": {
     "tag": "b12845",
     "assets": [
@@ -2250,6 +2250,32 @@
           "revision": "8f5be0e405df00fdc3cc2905ca63aaccedafd59f",
           "size": 34820885088,
           "sha256": "a446788180b663723ba614e795cb1603afa01f87ce9f29884cd8a431da3f433b"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "display": "Qwen4 35B A3B",
+      "publisher": "Qwen",
+      "license": "apache-2.0",
+      "released": "2026-12-03",
+      "gated": false,
+      "params": 56376690560,
+      "active_params": 24390928256,
+      "arch": {
+        "n_layer": 41,
+        "n_kv_heads": 2,
+        "head_dim": 256
+      },
+      "ctx_default": 1048576,
+      "files": [
+        {
+          "quant": "q4_k_m",
+          "repo": "bartowski/Qwen4-35B-A3B-GGUF",
+          "file": "Qwen4-35B-A3B-Q4_K_M.gguf",
+          "revision": "beca70cfdea28322e3ed11e224848936fb0ccfc6",
+          "size": 37308182816,
+          "sha256": "e460b427a02773d2efb8f7c267460763333991ef46fb7e6db632894f7a2da3e7"
         }
       ]
     }
