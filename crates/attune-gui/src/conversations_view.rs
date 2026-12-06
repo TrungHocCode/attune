@@ -7,6 +7,7 @@ use uicraft::behaviors::{
 use uicraft::prelude::*;
 
 use crate::conversation_sessions::Sessions;
+use crate::markdown::{self, Block, Span};
 use crate::ui::tokens::GeistTokens;
 
 const PANEL: NodeId = NodeId(800);
@@ -69,6 +70,17 @@ const LABEL_HEIGHT: f64 = 20.0;
 const CONTROL_PADDING: f32 = 8.0;
 const CONTROL_ICON_SIZE: f32 = 16.0;
 
+// Markdown block geometry (logical px).
+const BLOCK_GAP: f64 = 8.0;
+const LIST_INDENT: f64 = 18.0;
+const LIST_MARKER: f64 = 20.0;
+const QUOTE_INDENT: f64 = 14.0;
+const QUOTE_PAD: f64 = 8.0;
+const CODE_PAD: f64 = 8.0;
+const TABLE_CELL_PAD_X: f64 = 6.0;
+const TABLE_CELL_PAD_Y: f64 = 4.0;
+const RULE_HEIGHT: f64 = 9.0;
+
 static PLUS: LazyLock<Option<SvgIcon>> = LazyLock::new(|| {
     SvgIcon::parse(
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>"#,
@@ -124,9 +136,24 @@ pub(crate) struct ConversationsView {
 
 struct MessageLayout {
     bytes: usize,
+    tidied: bool,
     height: f64,
     text_width: f64,
     top: f64,
+    blocks: Vec<LaidOutBlock>,
+}
+
+struct LaidOutBlock {
+    block: Block,
+    y: f64,
+    height: f64,
+    table: Option<TableGeometry>,
+}
+
+struct TableGeometry {
+    column_width: f64,
+    header_height: f64,
+    row_heights: Vec<f64>,
 }
 
 struct RecentRow {
@@ -1418,6 +1445,7 @@ impl ConversationsView {
         }
         let entries = &self.sessions.current().messages;
         let context_start = self.sessions.current().context_start;
+        let generating = self.sessions.is_generating_here();
         let mut top = 12.0;
         self.messages.truncate(entries.len());
         for (index, message) in entries.iter().enumerate() {
@@ -1427,37 +1455,47 @@ impl ConversationsView {
             let text_width = message_width(width, &message.role);
             let style = body_style(t);
             let bytes = message.content.len();
+            // Only the reply being streamed is tidied; re-parse it untouched
+            // once generation stops.
+            let tidied = generating && index + 1 == entries.len() && message.role != "user";
             if index == self.messages.len() {
                 self.messages.push(MessageLayout {
                     bytes: usize::MAX,
+                    tidied: false,
                     height: 0.0,
                     text_width,
                     top,
+                    blocks: Vec::new(),
                 });
             }
             let layout = &mut self.messages[index];
-            if layout.bytes != bytes {
-                let metrics = engine.measure_text(
-                    &message.content,
-                    style,
-                    Some(text_width as f32),
-                    self.scale,
-                );
-                layout.bytes = bytes;
-                layout.text_width = if message.role == "user" {
-                    (f64::from(metrics.width).ceil() + 2.0)
+            if layout.bytes != bytes || layout.tidied != tidied {
+                if message.role == "user" {
+                    let metrics = engine.measure_text(
+                        &message.content,
+                        style,
+                        Some(text_width as f32),
+                        self.scale,
+                    );
+                    layout.text_width = (f64::from(metrics.width).ceil() + 2.0)
                         .max(44.0)
-                        .min(text_width)
+                        .min(text_width);
+                    layout.height =
+                        LABEL_HEIGHT + f64::from(metrics.height).max(22.0) + MESSAGE_PADDING * 2.0;
+                    layout.blocks.clear();
                 } else {
-                    text_width
-                };
-                layout.height = LABEL_HEIGHT
-                    + f64::from(metrics.height).max(22.0)
-                    + if message.role == "user" {
-                        MESSAGE_PADDING * 2.0
+                    let source = if tidied {
+                        markdown::close_streaming_tail(&message.content)
                     } else {
-                        0.0
+                        Cow::Borrowed(message.content.as_str())
                     };
+                    let parsed = markdown::parse(&source);
+                    layout.text_width = text_width;
+                    layout.blocks = layout_blocks(engine, parsed, text_width, self.scale, t);
+                    layout.height = LABEL_HEIGHT + block_stack_height(&layout.blocks).max(22.0);
+                }
+                layout.bytes = bytes;
+                layout.tidied = tidied;
             }
             layout.top = top;
             top += layout.height + MESSAGE_GAP;
@@ -1671,19 +1709,37 @@ impl ConversationsView {
                 )
                 .weight(600),
             );
-            cx.draw_text_left(
-                Rect {
-                    y: rect.y + LABEL_HEIGHT,
-                    height: rect.height - LABEL_HEIGHT,
-                    ..rect
-                },
-                &message.content,
-                if dimmed {
-                    TextStyle::new(14.0, GeistTokens::rgb(t.fg_muted)).line_height(1.5)
-                } else {
-                    body_style(t)
-                },
-            );
+            let content = Rect {
+                y: rect.y + LABEL_HEIGHT,
+                height: rect.height - LABEL_HEIGHT,
+                ..rect
+            };
+            if user {
+                cx.draw_text_left(
+                    content,
+                    &message.content,
+                    if dimmed {
+                        TextStyle::new(14.0, GeistTokens::rgb(t.fg_muted)).line_height(1.5)
+                    } else {
+                        body_style(t)
+                    },
+                );
+            } else {
+                for block in &layout.blocks {
+                    let band = Rect {
+                        y: content.y + block.y,
+                        height: block.height,
+                        ..content
+                    };
+                    if band.y >= content.y + content.height {
+                        break;
+                    }
+                    if band.y + band.height <= content.y {
+                        continue;
+                    }
+                    paint_markdown_block(cx, block, band, t, dimmed);
+                }
+            }
         }
         if let Some(thumb) = self.thumb_rect() {
             let color = if self.focused == Some(SCROLLBAR)
@@ -2208,6 +2264,465 @@ fn inset(rect: Rect, x: f64, y: f64) -> Rect {
 
 fn body_style(t: &GeistTokens) -> TextStyle {
     TextStyle::new(14.0, GeistTokens::rgb(t.fg)).line_height(1.5)
+}
+
+fn markdown_base_style(t: &GeistTokens, dimmed: bool) -> TextStyle {
+    if dimmed {
+        TextStyle::new(14.0, GeistTokens::rgb(t.fg_muted)).line_height(1.5)
+    } else {
+        body_style(t)
+    }
+}
+
+fn quote_style(t: &GeistTokens, dimmed: bool) -> TextStyle {
+    let color = if dimmed { t.fg_disabled } else { t.fg_muted };
+    TextStyle::new(14.0, GeistTokens::rgb(color)).line_height(1.5)
+}
+
+fn heading_style(level: u8, t: &GeistTokens, dimmed: bool) -> TextStyle {
+    let size = match level {
+        1 => 22.0,
+        2 => 19.0,
+        3 => 16.5,
+        _ => 15.0,
+    };
+    let color = if dimmed { t.fg_muted } else { t.fg };
+    TextStyle::new(size, GeistTokens::rgb(color))
+        .weight(650)
+        .line_height(1.3)
+}
+
+fn inline_runs(spans: &[Span], base: TextStyle, t: &GeistTokens, dimmed: bool) -> Vec<TextRun> {
+    spans
+        .iter()
+        .filter(|span| !span.text.is_empty())
+        .map(|span| {
+            let mut style = base;
+            if span.bold {
+                style = style.weight(650);
+            }
+            if span.italic {
+                style = style.italic(true);
+            }
+            if span.strike {
+                style = style.strikethrough(true);
+            }
+            if span.code {
+                style = style.family(FontFamily::Monospace);
+                style.size = 13.0;
+            }
+            if span.link {
+                style = style.underline(true);
+                style.rgb = GeistTokens::rgb(if dimmed { t.fg_muted } else { t.accent });
+            }
+            let mut run = TextRun::new(span.text.clone(), style);
+            if span.code {
+                run = run.with_bg(if dimmed {
+                    t.surface
+                } else {
+                    t.surface_elevated
+                });
+            }
+            run
+        })
+        .collect()
+}
+
+fn code_runs(text: &str, t: &GeistTokens, dimmed: bool) -> Vec<TextRun> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let color = if dimmed { t.fg_muted } else { t.fg };
+    vec![TextRun::new(
+        text.to_string(),
+        TextStyle::new(13.0, GeistTokens::rgb(color))
+            .family(FontFamily::Monospace)
+            .line_height(1.45),
+    )]
+}
+
+fn block_runs(block: &Block, t: &GeistTokens, dimmed: bool) -> Vec<TextRun> {
+    match block {
+        Block::Paragraph { spans, .. } | Block::ListItem { spans, .. } => {
+            inline_runs(spans, markdown_base_style(t, dimmed), t, dimmed)
+        }
+        Block::Quote { spans, .. } => inline_runs(spans, quote_style(t, dimmed), t, dimmed),
+        Block::Heading { level, spans } => {
+            inline_runs(spans, heading_style(*level, t, dimmed), t, dimmed)
+        }
+        Block::Code { text } => code_runs(text, t, dimmed),
+        Block::Rule | Block::Table { .. } => Vec::new(),
+    }
+}
+
+fn measure_cells(
+    engine: &mut TextEngine,
+    cells: &[Vec<Span>],
+    cell_width: f32,
+    scale: f32,
+    t: &GeistTokens,
+    dimmed: bool,
+    bold: bool,
+) -> f64 {
+    let mut height: f64 = 0.0;
+    for cell in cells {
+        let mut base = markdown_base_style(t, dimmed);
+        if bold {
+            base = base.weight(650);
+        }
+        let runs = inline_runs(cell, base, t, dimmed);
+        let metrics = engine.measure_rich_text(&runs, TextOverflow::Clip, Some(cell_width), scale);
+        height = height.max(f64::from(metrics.height));
+    }
+    height
+}
+
+fn measure_table(
+    engine: &mut TextEngine,
+    header: &[Vec<Span>],
+    rows: &[Vec<Vec<Span>>],
+    width: f64,
+    scale: f32,
+    t: &GeistTokens,
+    dimmed: bool,
+) -> (f64, TableGeometry) {
+    let columns = header
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
+    let column_width = (width / columns as f64).max(1.0);
+    let cell_width = (column_width - TABLE_CELL_PAD_X * 2.0).max(1.0) as f32;
+    let header_height = if header.is_empty() {
+        0.0
+    } else {
+        measure_cells(engine, header, cell_width, scale, t, dimmed, true) + TABLE_CELL_PAD_Y * 2.0
+    };
+    let row_heights: Vec<f64> = rows
+        .iter()
+        .map(|row| {
+            measure_cells(engine, row, cell_width, scale, t, dimmed, false) + TABLE_CELL_PAD_Y * 2.0
+        })
+        .collect();
+    let mut height = header_height;
+    if header_height > 0.0 {
+        height += 1.0;
+    }
+    for row_height in &row_heights {
+        height += row_height + 1.0;
+    }
+    (
+        height.max(1.0),
+        TableGeometry {
+            column_width,
+            header_height,
+            row_heights,
+        },
+    )
+}
+
+fn measure_block(
+    engine: &mut TextEngine,
+    block: &Block,
+    width: f64,
+    scale: f32,
+    t: &GeistTokens,
+    dimmed: bool,
+) -> (f64, Option<TableGeometry>) {
+    match block {
+        Block::Rule => (RULE_HEIGHT, None),
+        Block::Code { text } => {
+            let runs = code_runs(text, t, dimmed);
+            let padding = CODE_PAD * 2.0;
+            let inner = (width - padding).max(1.0);
+            let metrics =
+                engine.measure_rich_text(&runs, TextOverflow::Clip, Some(inner as f32), scale);
+            (f64::from(metrics.height) + padding, None)
+        }
+        Block::Table { header, rows, .. } => {
+            let (height, geometry) = measure_table(engine, header, rows, width, scale, t, dimmed);
+            (height, Some(geometry))
+        }
+        Block::ListItem { depth, spans, .. } => {
+            let inset = *depth as f64 * LIST_INDENT + LIST_MARKER;
+            let runs = inline_runs(spans, markdown_base_style(t, dimmed), t, dimmed);
+            let metrics = engine.measure_rich_text(
+                &runs,
+                TextOverflow::Clip,
+                Some((width - inset).max(1.0) as f32),
+                scale,
+            );
+            (f64::from(metrics.height).max(18.0), None)
+        }
+        Block::Quote { depth, spans } => {
+            let inset = *depth as f64 * QUOTE_INDENT + QUOTE_PAD;
+            let runs = inline_runs(spans, quote_style(t, dimmed), t, dimmed);
+            let metrics = engine.measure_rich_text(
+                &runs,
+                TextOverflow::Clip,
+                Some((width - inset).max(1.0) as f32),
+                scale,
+            );
+            (f64::from(metrics.height), None)
+        }
+        Block::Paragraph { .. } | Block::Heading { .. } => {
+            let runs = block_runs(block, t, dimmed);
+            let metrics = engine.measure_rich_text(
+                &runs,
+                TextOverflow::Clip,
+                Some(width.max(1.0) as f32),
+                scale,
+            );
+            (f64::from(metrics.height), None)
+        }
+    }
+}
+
+fn layout_blocks(
+    engine: &mut TextEngine,
+    blocks: Vec<Block>,
+    width: f64,
+    scale: f32,
+    t: &GeistTokens,
+) -> Vec<LaidOutBlock> {
+    let dimmed = false;
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut y = 0.0;
+    let mut previous_was_list_item = false;
+    for (index, block) in blocks.into_iter().enumerate() {
+        if index > 0 {
+            y += if matches!(block, Block::Heading { .. }) {
+                BLOCK_GAP + 6.0
+            } else if matches!(block, Block::ListItem { .. }) && previous_was_list_item {
+                2.0
+            } else {
+                BLOCK_GAP
+            };
+        }
+        let (height, table) = measure_block(engine, &block, width, scale, t, dimmed);
+        previous_was_list_item = matches!(block, Block::ListItem { .. });
+        out.push(LaidOutBlock {
+            block,
+            y,
+            height,
+            table,
+        });
+        y += height;
+    }
+    out
+}
+
+fn block_stack_height(blocks: &[LaidOutBlock]) -> f64 {
+    blocks
+        .last()
+        .map(|block| block.y + block.height)
+        .unwrap_or(0.0)
+}
+
+fn table_align(alignments: &[crate::markdown::Align], column: usize) -> TextAlign {
+    match alignments.get(column) {
+        Some(crate::markdown::Align::Center) => TextAlign::Center,
+        Some(crate::markdown::Align::Right) => TextAlign::Right,
+        _ => TextAlign::Left,
+    }
+}
+
+fn paint_table(
+    cx: &mut PaintCx<'_>,
+    block: &Block,
+    geometry: &TableGeometry,
+    band: Rect,
+    t: &GeistTokens,
+    dimmed: bool,
+) {
+    let Block::Table {
+        header,
+        rows,
+        alignments,
+    } = block
+    else {
+        return;
+    };
+    let columns = header
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
+    let column_width = geometry.column_width;
+    let cell_width = (column_width - TABLE_CELL_PAD_X * 2.0).max(1.0);
+    let text_height = |height: f64| (height - TABLE_CELL_PAD_Y * 2.0).max(1.0);
+
+    let mut y = band.y;
+    if !header.is_empty() {
+        for (column, cell) in header.iter().enumerate() {
+            let mut base = markdown_base_style(t, dimmed);
+            base = base.weight(650);
+            let runs = inline_runs(cell, base, t, dimmed);
+            let rect = Rect {
+                x: band.x + column as f64 * column_width + TABLE_CELL_PAD_X,
+                y,
+                width: cell_width,
+                height: text_height(geometry.header_height),
+            };
+            cx.draw_rich_text(
+                rect,
+                runs,
+                table_align(alignments, column),
+                TextOverflow::Clip,
+            );
+        }
+    }
+    let mut line_y = y + geometry.header_height;
+    if geometry.header_height > 0.0 {
+        cx.fill_rounded_rect(
+            Rect {
+                y: line_y,
+                height: 1.0,
+                ..band
+            },
+            0.0,
+            t.border,
+        );
+        y = line_y + 1.0;
+    }
+    for (row, row_height) in rows.iter().zip(&geometry.row_heights) {
+        for (column, cell) in row.iter().enumerate() {
+            let runs = inline_runs(cell, markdown_base_style(t, dimmed), t, dimmed);
+            let rect = Rect {
+                x: band.x + column as f64 * column_width + TABLE_CELL_PAD_X,
+                y,
+                width: cell_width,
+                height: text_height(*row_height),
+            };
+            cx.draw_rich_text(
+                rect,
+                runs,
+                table_align(alignments, column),
+                TextOverflow::Clip,
+            );
+        }
+        line_y = y + row_height;
+        cx.fill_rounded_rect(
+            Rect {
+                y: line_y,
+                height: 1.0,
+                ..band
+            },
+            0.0,
+            t.border,
+        );
+        y = line_y + 1.0;
+    }
+    for column in 1..columns {
+        cx.fill_rounded_rect(
+            Rect {
+                x: band.x + column as f64 * column_width,
+                y: band.y,
+                width: 1.0,
+                height: band.height,
+            },
+            0.0,
+            t.border,
+        );
+    }
+}
+
+fn paint_markdown_block(
+    cx: &mut PaintCx<'_>,
+    laid: &LaidOutBlock,
+    band: Rect,
+    t: &GeistTokens,
+    dimmed: bool,
+) {
+    match &laid.block {
+        Block::Paragraph { spans, .. } => {
+            let runs = inline_runs(spans, markdown_base_style(t, dimmed), t, dimmed);
+            cx.draw_rich_text(band, runs, TextAlign::Left, TextOverflow::Clip);
+        }
+        Block::Heading { level, spans } => {
+            let runs = inline_runs(spans, heading_style(*level, t, dimmed), t, dimmed);
+            cx.draw_rich_text(band, runs, TextAlign::Left, TextOverflow::Clip);
+        }
+        Block::ListItem {
+            marker,
+            depth,
+            spans,
+        } => {
+            let x = band.x + *depth as f64 * LIST_INDENT;
+            if !marker.is_empty() {
+                cx.draw_text_left(
+                    Rect {
+                        x,
+                        y: band.y,
+                        width: LIST_MARKER,
+                        height: band.height,
+                    },
+                    marker.as_str(),
+                    TextStyle::new(
+                        14.0,
+                        GeistTokens::rgb(if dimmed { t.fg_disabled } else { t.fg_muted }),
+                    )
+                    .line_height(1.5),
+                );
+            }
+            let runs = inline_runs(spans, markdown_base_style(t, dimmed), t, dimmed);
+            let rect = Rect {
+                x: x + LIST_MARKER,
+                width: (band.width - *depth as f64 * LIST_INDENT - LIST_MARKER).max(1.0),
+                ..band
+            };
+            cx.draw_rich_text(rect, runs, TextAlign::Left, TextOverflow::Clip);
+        }
+        Block::Quote { depth, spans } => {
+            let x = band.x + *depth as f64 * QUOTE_INDENT;
+            cx.fill_rounded_rect(
+                Rect {
+                    x,
+                    y: band.y,
+                    width: 3.0,
+                    height: band.height,
+                },
+                1.5,
+                t.border,
+            );
+            let runs = inline_runs(spans, quote_style(t, dimmed), t, dimmed);
+            let rect = Rect {
+                x: x + QUOTE_PAD,
+                width: (band.width - *depth as f64 * QUOTE_INDENT - QUOTE_PAD).max(1.0),
+                ..band
+            };
+            cx.draw_rich_text(rect, runs, TextAlign::Left, TextOverflow::Clip);
+        }
+        Block::Code { text } => {
+            let background = if dimmed {
+                t.surface
+            } else {
+                t.surface_elevated
+            };
+            cx.fill_rounded_rect(band, 6.0, background);
+            let runs = code_runs(text, t, dimmed);
+            cx.draw_rich_text(
+                inset(band, CODE_PAD, CODE_PAD),
+                runs,
+                TextAlign::Left,
+                TextOverflow::Clip,
+            );
+        }
+        Block::Rule => {
+            cx.fill_rounded_rect(
+                Rect {
+                    y: band.y + band.height * 0.5,
+                    height: 1.0,
+                    ..band
+                },
+                0.0,
+                t.border,
+            );
+        }
+        Block::Table { .. } => {
+            if let Some(geometry) = &laid.table {
+                paint_table(cx, &laid.block, geometry, band, t, dimmed);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

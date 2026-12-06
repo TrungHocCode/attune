@@ -638,6 +638,158 @@ fn summarize_stores_the_summary_and_sends_it_as_a_system_message() {
     worker.join().unwrap();
 }
 
+#[test]
+fn assistant_markdown_is_painted_as_rich_text() {
+    let mut harness = transcript_harness(vec![
+        attune_serve::Message {
+            role: "user".into(),
+            content: "Question".into(),
+        },
+        attune_serve::Message {
+            role: "assistant".into(),
+            content: "# Title\n\n**bold** text".into(),
+        },
+    ]);
+    let scene = harness
+        .paint_window_scene(WindowId::PRIMARY)
+        .expect("scene");
+    let mut found_bold = false;
+    for command in scene.commands() {
+        match command {
+            DrawCmd::DrawRichText { runs, .. } => {
+                for run in runs {
+                    assert!(!run.text.contains("**"), "raw markdown leaked into {run:?}");
+                    if run.text == "bold" {
+                        assert!(run.style.effective_weight() >= 600);
+                        found_bold = true;
+                    }
+                }
+            }
+            DrawCmd::DrawText { text, .. } => {
+                assert!(!text.contains("**"), "raw markdown leaked into {text:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(found_bold, "bold markdown run was not painted");
+}
+
+#[test]
+fn streaming_markdown_tail_is_tidied_before_it_is_painted() {
+    let server = TcpListener::bind("127.0.0.1:0").expect("chat server");
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        let (mut models, route, _) = request(&server);
+        assert_eq!(route, "/v1/models");
+        reply(
+            &mut models,
+            "application/json",
+            r#"{"data":[{"id":"test-model"}]}"#,
+        );
+
+        let (mut chat, route, _) = request(&server);
+        assert_eq!(route, "/v1/chat/completions");
+        chat.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        chat.write_all(delta("**bo").as_bytes()).unwrap();
+        // Hold the stream open until the test stops the reply.
+        let _ = chat.read(&mut [0]);
+    });
+
+    let mut app = AttuneGuiApp::new();
+    app.conversations.sessions = Sessions::local();
+    app.conversations.sessions.use_managed_server(Some(&url));
+    let mut harness = TestHarness::new(
+        app,
+        Size {
+            width: 760.0,
+            height: 480.0,
+        },
+    );
+    // Entering the tab probes the managed server for its model id.
+    harness.click_node(NEW_CHAT);
+    wait_until(
+        &mut harness,
+        |app| matches!(&app.conversations.sessions.model, Some(Ok(Some(model))) if model == "test-model"),
+    );
+    harness.click_node(EDITOR);
+    harness.send_ime_commit("Hi");
+    harness.press_key(Key::Enter);
+    wait_until(&mut harness, |app| {
+        app.conversations
+            .sessions
+            .current()
+            .messages
+            .last()
+            .is_some_and(|message| message.content == "**bo")
+    });
+    assert!(harness.app().conversations.sessions.is_busy());
+
+    let scene = harness
+        .paint_window_scene(WindowId::PRIMARY)
+        .expect("scene");
+    let mut found_bold = false;
+    for command in scene.commands() {
+        match command {
+            DrawCmd::DrawRichText { runs, .. } => {
+                for run in runs {
+                    assert!(!run.text.contains("**"), "raw markdown leaked into {run:?}");
+                    if run.text == "bo" {
+                        assert!(run.style.effective_weight() >= 600);
+                        found_bold = true;
+                    }
+                }
+            }
+            DrawCmd::DrawText { text, .. } => {
+                assert!(!text.contains("**"), "raw markdown leaked into {text:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(found_bold, "the streamed bold tail was not painted");
+
+    harness.click_node(SEND);
+    drop(harness);
+    worker.join().unwrap();
+}
+
+#[test]
+fn user_messages_are_still_painted_literally() {
+    let mut harness = transcript_harness(vec![attune_serve::Message {
+        role: "user".into(),
+        content: "**x**".into(),
+    }]);
+    let scene = harness
+        .paint_window_scene(WindowId::PRIMARY)
+        .expect("scene");
+    let drawn = scene
+        .commands()
+        .iter()
+        .any(|command| matches!(command, DrawCmd::DrawText { text, .. } if text == "**x**"));
+    assert!(drawn, "user message should keep its literal text");
+}
+
+fn transcript_harness(messages: Vec<attune_serve::Message>) -> TestHarness<AttuneGuiApp> {
+    let mut app = AttuneGuiApp::new();
+    app.set_active_tab(Tab::Conversations);
+    let mut sessions = Sessions::local();
+    sessions.entries = vec![Conversation {
+        messages,
+        ..Conversation::default()
+    }];
+    sessions.active = 0;
+    app.conversations.sessions = sessions;
+    TestHarness::new(
+        app,
+        Size {
+            width: 760.0,
+            height: 480.0,
+        },
+    )
+}
+
 fn context_conversation() -> Conversation {
     let messages = [
         ("First question", "First answer"),
