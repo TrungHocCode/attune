@@ -4,6 +4,8 @@
 //! converted into a small block model here. Nothing in this module touches
 //! `uicraft`, which keeps it unit-testable without a GPU or text engine.
 
+use std::borrow::Cow;
+
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 /// One inline run of text with its emphasis flags.
@@ -60,6 +62,175 @@ pub enum Block {
 /// Parse `src` into blocks. HTML and math stay as literal text.
 pub fn parse(src: &str) -> Vec<Block> {
     ParserState::default().run(src)
+}
+
+/// Tidy the unfinished tail of a streaming assistant reply.
+///
+/// Mid-stream text is re-parsed on every chunk, so half-written markdown would
+/// otherwise flash as raw characters (a lone `**`, a table header waiting for
+/// its separator row). Only the tail is edited; once streaming ends the caller
+/// parses the untouched text and the result is identical to what the author
+/// meant to write.
+pub fn close_streaming_tail(src: &str) -> Cow<'_, str> {
+    if src.is_empty() || in_open_fence(src) {
+        return Cow::Borrowed(src);
+    }
+    let mut text = src.to_string();
+    let mut changed = false;
+    while drop_dangling_table_line(&mut text) {
+        changed = true;
+    }
+    changed |= strip_trailing_marker(&mut text);
+    let closers = pending_closers(&text);
+    if !changed && closers.is_empty() {
+        return Cow::Borrowed(src);
+    }
+    text.push_str(&closers);
+    Cow::Owned(text)
+}
+
+fn in_open_fence(src: &str) -> bool {
+    let fences = src
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            line.starts_with("```") || line.starts_with("~~~")
+        })
+        .count();
+    fences % 2 == 1
+}
+
+fn last_line(src: &str) -> Option<(usize, &str)> {
+    if src.is_empty() || src.ends_with('\n') {
+        return None;
+    }
+    let start = src.rfind('\n').map_or(0, |index| index + 1);
+    Some((start, &src[start..]))
+}
+
+fn previous_line(src: &str, start: usize) -> Option<(usize, &str)> {
+    if start == 0 {
+        return None;
+    }
+    let before = &src[..start - 1];
+    let start = before.rfind('\n').map_or(0, |index| index + 1);
+    Some((start, &before[start..]))
+}
+
+fn is_table_line(line: &str) -> bool {
+    line.trim_start().starts_with('|')
+}
+
+fn is_separator_progress(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty()
+        && line
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':') || c.is_whitespace())
+}
+
+/// Drop a trailing table line that cannot be rendered yet: a header without its
+/// separator, or a separator without a complete row under it.
+fn drop_dangling_table_line(src: &mut String) -> bool {
+    let Some((start, line)) = last_line(src.as_str()) else {
+        return false;
+    };
+    let header = is_table_line(line);
+    if !header && !is_separator_progress(line) {
+        return false;
+    }
+    let drop = match previous_line(src.as_str(), start) {
+        None => header,
+        Some((start_of_previous, previous)) => {
+            if is_table_line(previous) {
+                // A separator only renders once the header is its sole table
+                // line; a bare `|` or `|---` under a header is still waiting.
+                is_separator_progress(line)
+                    && previous_line(src.as_str(), start_of_previous)
+                        .is_none_or(|(_, before)| !is_table_line(before))
+            } else {
+                header
+            }
+        }
+    };
+    if !drop {
+        return false;
+    }
+    src.truncate(start.saturating_sub(1));
+    true
+}
+
+/// Remove a trailing run of emphasis/code markers that is still incomplete.
+fn strip_trailing_marker(src: &mut String) -> bool {
+    let Some((start, line)) = last_line(src.as_str()) else {
+        return false;
+    };
+    let run = line.len() - line.trim_end_matches(['*', '_', '~', '`']).len();
+    if run == 0 {
+        return false;
+    }
+    let before = &line[..line.len() - run];
+    if !before.chars().next_back().is_none_or(char::is_whitespace) {
+        return false;
+    }
+    src.truncate(start + before.len());
+    true
+}
+
+/// Close emphasis, strikethrough and inline-code spans still open in the last
+/// paragraph. Backticks are counted separately because they also suppress the
+/// markers inside a code span.
+fn pending_closers(src: &str) -> String {
+    let paragraph = src.rsplit_once("\n\n").map_or(src, |(_, tail)| tail);
+    let bytes = paragraph.as_bytes();
+    let mut index = 0;
+    let mut in_code = false;
+    let mut strong = 0usize;
+    let mut strike = 0usize;
+    let mut ticks = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'`' {
+            let run = run_len(bytes, index, b'`');
+            if run % 2 == 1 {
+                in_code = !in_code;
+                ticks += 1;
+            }
+            index += run;
+            continue;
+        }
+        if byte == b'*' || byte == b'~' {
+            let run = run_len(bytes, index, byte);
+            if !in_code && (run / 2) % 2 == 1 {
+                if byte == b'*' {
+                    strong += 1;
+                } else {
+                    strike += 1;
+                }
+            }
+            index += run;
+            continue;
+        }
+        index += 1;
+    }
+    let mut closers = String::new();
+    if ticks % 2 == 1 {
+        closers.push('`');
+    }
+    if strike % 2 == 1 {
+        closers.push_str("~~");
+    }
+    if strong % 2 == 1 {
+        closers.push_str("**");
+    }
+    closers
+}
+
+fn run_len(bytes: &[u8], start: usize, marker: u8) -> usize {
+    bytes[start..]
+        .iter()
+        .take_while(|&&byte| byte == marker)
+        .count()
 }
 
 #[derive(Default)]
@@ -476,6 +647,59 @@ mod tests {
         let spans = spans(&blocks[0]);
         assert_eq!(spans[0].text, "**bold");
         assert!(!spans[0].bold);
+    }
+
+    #[test]
+    fn streaming_bold_tail_is_closed_before_parsing() {
+        let tidied = close_streaming_tail("Use **Rust");
+        assert!(matches!(tidied, Cow::Owned(_)));
+        let blocks = parse(&tidied);
+        let spans = spans(&blocks[0]);
+        let bold = spans
+            .iter()
+            .find(|span| span.bold)
+            .expect("bold span after closing the tail");
+        assert_eq!(bold.text, "Rust");
+        assert!(spans.iter().all(|span| !span.text.contains("**")));
+    }
+
+    #[test]
+    fn streaming_table_header_waits_for_its_separator() {
+        for src in [
+            "Intro\n\n| Feature | Python |",
+            "Intro\n\n| Feature | Python |\n|---",
+        ] {
+            let tidied = close_streaming_tail(src);
+            assert!(matches!(tidied, Cow::Owned(_)), "{src:?}");
+            let blocks = parse(&tidied);
+            assert_eq!(blocks.len(), 1, "{src:?} -> {tidied:?}");
+            let spans = spans(&blocks[0]);
+            assert_eq!(spans[0].text, "Intro");
+            assert!(spans.iter().all(|span| !span.text.contains('|')));
+        }
+    }
+
+    #[test]
+    fn complete_table_is_left_alone() {
+        let src = "Intro\n\n| A | B |\n|---|---|\n| 1 | 2 |";
+        assert!(matches!(close_streaming_tail(src), Cow::Borrowed(_)));
+        let blocks = parse(&close_streaming_tail(src));
+        assert!(blocks
+            .iter()
+            .any(|block| matches!(block, Block::Table { .. })));
+    }
+
+    #[test]
+    fn streaming_tail_strips_lone_markers_and_leaves_fences_alone() {
+        assert!(!close_streaming_tail("text **").contains('*'));
+        let fence = "```rust\nlet x = **y";
+        assert_eq!(close_streaming_tail(fence).as_ref(), fence);
+    }
+
+    #[test]
+    fn balanced_message_is_borrowed() {
+        let src = "Some **bold** and `code` with ~~strike~~.";
+        assert!(matches!(close_streaming_tail(src), Cow::Borrowed(_)));
     }
 
     #[test]

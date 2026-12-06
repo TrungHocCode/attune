@@ -136,6 +136,7 @@ pub(crate) struct ConversationsView {
 
 struct MessageLayout {
     bytes: usize,
+    tidied: bool,
     height: f64,
     text_width: f64,
     top: f64,
@@ -1444,6 +1445,7 @@ impl ConversationsView {
         }
         let entries = &self.sessions.current().messages;
         let context_start = self.sessions.current().context_start;
+        let generating = self.sessions.is_generating_here();
         let mut top = 12.0;
         self.messages.truncate(entries.len());
         for (index, message) in entries.iter().enumerate() {
@@ -1453,9 +1455,13 @@ impl ConversationsView {
             let text_width = message_width(width, &message.role);
             let style = body_style(t);
             let bytes = message.content.len();
+            // Only the reply being streamed is tidied; re-parse it untouched
+            // once generation stops.
+            let tidied = generating && index + 1 == entries.len() && message.role != "user";
             if index == self.messages.len() {
                 self.messages.push(MessageLayout {
                     bytes: usize::MAX,
+                    tidied: false,
                     height: 0.0,
                     text_width,
                     top,
@@ -1463,7 +1469,7 @@ impl ConversationsView {
                 });
             }
             let layout = &mut self.messages[index];
-            if layout.bytes != bytes {
+            if layout.bytes != bytes || layout.tidied != tidied {
                 if message.role == "user" {
                     let metrics = engine.measure_text(
                         &message.content,
@@ -1478,12 +1484,18 @@ impl ConversationsView {
                         LABEL_HEIGHT + f64::from(metrics.height).max(22.0) + MESSAGE_PADDING * 2.0;
                     layout.blocks.clear();
                 } else {
-                    let parsed = markdown::parse(&message.content);
+                    let source = if tidied {
+                        markdown::close_streaming_tail(&message.content)
+                    } else {
+                        Cow::Borrowed(message.content.as_str())
+                    };
+                    let parsed = markdown::parse(&source);
                     layout.text_width = text_width;
                     layout.blocks = layout_blocks(engine, parsed, text_width, self.scale, t);
                     layout.height = LABEL_HEIGHT + block_stack_height(&layout.blocks).max(22.0);
                 }
                 layout.bytes = bytes;
+                layout.tidied = tidied;
             }
             layout.top = top;
             top += layout.height + MESSAGE_GAP;
