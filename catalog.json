@@ -1,6 +1,6 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-12-05T12:05:23Z",
+  "generated_at": "2026-12-06T12:01:57Z",
   "llama_cpp": {
     "tag": "b12845",
     "assets": [
@@ -1972,19 +1972,19 @@
       "files": [
         {
           "quant": "q4_k_m",
-          "repo": "bartowski/Qwen_Qwen3-30B-A3B-Instruct-2507-GGUF",
-          "file": "Qwen_Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf",
-          "revision": "6c6e8692f43e4ca663f7ece8229a1361090d3a4c",
-          "size": 18632183808,
-          "sha256": "382b4f5a164d200f93790ee0e339fae12852896d23485cfb203ce868fea33a95"
+          "repo": "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF",
+          "file": "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf",
+          "revision": "eea7b2be5805a5f151f8847ede8e5f9a9284bf77",
+          "size": 18556686752,
+          "sha256": "6c997b8af17debdfb01d890214400ccbab00db6acc0ba8da5de1cc906c4774d0"
         },
         {
           "quant": "q8_0",
-          "repo": "bartowski/Qwen_Qwen3-30B-A3B-Instruct-2507-GGUF",
-          "file": "Qwen_Qwen3-30B-A3B-Instruct-2507-Q8_0.gguf",
-          "revision": "6c6e8692f43e4ca663f7ece8229a1361090d3a4c",
-          "size": 32483932160,
-          "sha256": "c2b7658bc62282083a8296a535400520b612a1044322be77ad7a53fa4d4fb92c"
+          "repo": "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF",
+          "file": "Qwen3-30B-A3B-Instruct-2507-Q8_0.gguf",
+          "revision": "eea7b2be5805a5f151f8847ede8e5f9a9284bf77",
+          "size": 32483932576,
+          "sha256": "47514861adaa7ae7f32818fe54595c7cbed2753417ba78df53054fcf7b9dcd88"
         }
       ]
     },
