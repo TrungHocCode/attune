@@ -28,4 +28,4 @@ attune-fetch = { path = "../attune-fetch" }
 # Justification (AGENTS 3.4): std has no Job Object API; the job makes the OS
 # kill llama-server when attune dies (#77). Raw bindings, no runtime cost, and
 # 0.61 is already in the lockfile via ctrlc/clap.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
