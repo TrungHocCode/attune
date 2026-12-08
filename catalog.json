@@ -1,6 +1,6 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-12-07T13:38:23Z",
+  "generated_at": "2026-12-08T14:34:00Z",
   "llama_cpp": {
     "tag": "b12845",
     "assets": [
@@ -2217,39 +2217,6 @@
           "revision": "8728e66249190b78dee8404869827328527f6b3b",
           "size": 34820884640,
           "sha256": "eb98ac969a968629efbbfe43ca7f1a511cf5c08f71d2e559ce0c1e0e4270e3df"
-        }
-      ]
-    },
-    {
-      "id": "qwq-32b-preview",
-      "display": "QwQ 32B Preview",
-      "publisher": "Qwen",
-      "license": "apache-2.0",
-      "released": "2024-11-27",
-      "gated": false,
-      "params": 32763876352,
-      "arch": {
-        "n_layer": 64,
-        "n_kv_heads": 8,
-        "head_dim": 128
-      },
-      "ctx_default": 32768,
-      "files": [
-        {
-          "quant": "q4_k_m",
-          "repo": "bartowski/QwQ-32B-Preview-GGUF",
-          "file": "QwQ-32B-Preview-Q4_K_M.gguf",
-          "revision": "8f5be0e405df00fdc3cc2905ca63aaccedafd59f",
-          "size": 19851336544,
-          "sha256": "c499801e682e2379528090c50e106837ca1d69dc3bf3ff3a9af830a0eb49cdf6"
-        },
-        {
-          "quant": "q8_0",
-          "repo": "bartowski/QwQ-32B-Preview-GGUF",
-          "file": "QwQ-32B-Preview-Q8_0.gguf",
-          "revision": "8f5be0e405df00fdc3cc2905ca63aaccedafd59f",
-          "size": 34820885088,
-          "sha256": "a446788180b663723ba614e795cb1603afa01f87ce9f29884cd8a431da3f433b"
         }
       ]
     },
