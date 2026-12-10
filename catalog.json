@@ -1,6 +1,6 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-12-09T16:54:34Z",
+  "generated_at": "2026-12-10T18:23:57Z",
   "llama_cpp": {
     "tag": "b12845",
     "assets": [
@@ -1628,39 +1628,6 @@
           "revision": "d0a692ef765eefbf2fabb130b3cb2e8917e3d225",
           "size": 15701597632,
           "sha256": "8180f66e3458e298830cebe7c9e8a9bde0ae6511d399fd99d3385b64324ac85d"
-        }
-      ]
-    },
-    {
-      "id": "codestral-22b-v0.1",
-      "display": "Codestral 22B v0.1",
-      "publisher": "mistralai",
-      "license": "other",
-      "released": "2024-05-29",
-      "gated": false,
-      "params": 22247282688,
-      "arch": {
-        "n_layer": 56,
-        "n_kv_heads": 8,
-        "head_dim": 128
-      },
-      "ctx_default": 32768,
-      "files": [
-        {
-          "quant": "q4_k_m",
-          "repo": "bartowski/Codestral-22B-v0.1-GGUF",
-          "file": "Codestral-22B-v0.1-Q4_K_M.gguf",
-          "revision": "0e6abe14d6aeaf2c99d5dc9973205e8e38692d90",
-          "size": 13341237600,
-          "sha256": "003e48ed892850b80994fcddca2bd6b833b092a4ef2db2853c33a3144245e06c"
-        },
-        {
-          "quant": "q8_0",
-          "repo": "bartowski/Codestral-22B-v0.1-GGUF",
-          "file": "Codestral-22B-v0.1-Q8_0.gguf",
-          "revision": "0e6abe14d6aeaf2c99d5dc9973205e8e38692d90",
-          "size": 23640547680,
-          "sha256": "4f9ad7e24043cf3ec19002737019f0798ebe1cecbfecba2e047ea07b92721ac0"
         }
       ]
     },
