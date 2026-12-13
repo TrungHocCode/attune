@@ -94,7 +94,11 @@
     "mistralai",
     "HuggingFaceTB",
     "ibm-granite",
-    "thinkingmachines"
+    "thinkingmachines",
+    "deepseek-ai",
+    "zai-org",
+    "THUDM",
+    "openai"
   ],
   "per_publisher_limit": 100
 }
