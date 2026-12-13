@@ -1,6 +1,6 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-12-12T18:23:50Z",
+  "generated_at": "2026-12-13T17:54:24Z",
   "llama_cpp": {
     "tag": "b12845",
     "assets": [
@@ -473,6 +473,39 @@
           "revision": "2d4a76a30b4af41ecd395c35725ac11688d4cfe4",
           "size": 1055609536,
           "sha256": "decd2598bc2c8ed08c19adc3c8fdd461ee19ed5708679d1c54ef54a5a30d4f33"
+        }
+      ]
+    },
+    {
+      "id": "deepseek-r1-distill-qwen-1.5b",
+      "display": "DeepSeek R1 Distill Qwen 1.5B",
+      "publisher": "deepseek-ai",
+      "license": "mit",
+      "released": "2025-01-20",
+      "gated": false,
+      "params": 1777088000,
+      "arch": {
+        "n_layer": 28,
+        "n_kv_heads": 2,
+        "head_dim": 128
+      },
+      "ctx_default": 131072,
+      "files": [
+        {
+          "quant": "q4_k_m",
+          "repo": "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",
+          "file": "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf",
+          "revision": "9cc28b17e86fa2415fcb070f8ee5ec27c965aa61",
+          "size": 1117320800,
+          "sha256": "1741e5b2d062b07acf048bf0d2c514dadf2a48f94e2b4aa0cfe069af3838ee2f"
+        },
+        {
+          "quant": "q8_0",
+          "repo": "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",
+          "file": "DeepSeek-R1-Distill-Qwen-1.5B-Q8_0.gguf",
+          "revision": "9cc28b17e86fa2415fcb070f8ee5ec27c965aa61",
+          "size": 1894532192,
+          "sha256": "166baa90e6a963de31a7713ff034f82317ff1fa41602f7c3ce583d3f6b551829"
         }
       ]
     },
@@ -1071,6 +1104,39 @@
       ]
     },
     {
+      "id": "deepseek-r1-distill-qwen-7b",
+      "display": "DeepSeek R1 Distill Qwen 7B",
+      "publisher": "deepseek-ai",
+      "license": "mit",
+      "released": "2025-01-20",
+      "gated": false,
+      "params": 7615616512,
+      "arch": {
+        "n_layer": 28,
+        "n_kv_heads": 4,
+        "head_dim": 128
+      },
+      "ctx_default": 131072,
+      "files": [
+        {
+          "quant": "q4_k_m",
+          "repo": "bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF",
+          "file": "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
+          "revision": "361004151d4f4f6b446dc5e6d46fbf4422a80d5f",
+          "size": 4683073504,
+          "sha256": "731ece8d06dc7eda6f6572997feb9ee1258db0784827e642909d9b565641937b"
+        },
+        {
+          "quant": "q8_0",
+          "repo": "bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF",
+          "file": "DeepSeek-R1-Distill-Qwen-7B-Q8_0.gguf",
+          "revision": "361004151d4f4f6b446dc5e6d46fbf4422a80d5f",
+          "size": 8098525152,
+          "sha256": "cae89f90c4c2f1894c95393903d2a9776aea7083023ae6cd285b1cc7adafc323"
+        }
+      ]
+    },
+    {
       "id": "qwen2-7b-instruct",
       "display": "Qwen2 7B Instruct",
       "publisher": "Qwen",
@@ -1170,39 +1236,6 @@
       ]
     },
     {
-      "id": "qwen2.5-math-7b-instruct",
-      "display": "Qwen2.5 Math 7B Instruct",
-      "publisher": "Qwen",
-      "license": "apache-2.0",
-      "released": "2024-09-19",
-      "gated": false,
-      "params": 7615616512,
-      "arch": {
-        "n_layer": 28,
-        "n_kv_heads": 4,
-        "head_dim": 128
-      },
-      "ctx_default": 4096,
-      "files": [
-        {
-          "quant": "q4_k_m",
-          "repo": "bartowski/Qwen2.5-Math-7B-Instruct-GGUF",
-          "file": "Qwen2.5-Math-7B-Instruct-Q4_K_M.gguf",
-          "revision": "22e2c9c42470193b2b643636564765c84bcb06cb",
-          "size": 4683074272,
-          "sha256": "7e03cee8c65b9ebf9ca14ddb010aca27b6b18e6c70f2779e94e7451d9529c091"
-        },
-        {
-          "quant": "q8_0",
-          "repo": "bartowski/Qwen2.5-Math-7B-Instruct-GGUF",
-          "file": "Qwen2.5-Math-7B-Instruct-Q8_0.gguf",
-          "revision": "22e2c9c42470193b2b643636564765c84bcb06cb",
-          "size": 8098525920,
-          "sha256": "dae82a819f3e5adeb728a2d2bb176f201550232ccd9c6c1cda57d01368fc5df3"
-        }
-      ]
-    },
-    {
       "id": "granite-3.3-8b-instruct",
       "display": "granite 3.3 8b instruct",
       "publisher": "ibm-granite",
@@ -1232,6 +1265,39 @@
           "revision": "e40e9dd739c7be00fa965c16ce167088190ce114",
           "size": 8684264992,
           "sha256": "8ced2b014c6b5d4b1be698fd2cb5b051b08ce0b439d2584eb358e0d3f0a00611"
+        }
+      ]
+    },
+    {
+      "id": "deepseek-r1-0528-qwen3-8b",
+      "display": "DeepSeek R1 0528 Qwen3 8B",
+      "publisher": "deepseek-ai",
+      "license": "mit",
+      "released": "2025-05-29",
+      "gated": false,
+      "params": 8190735360,
+      "arch": {
+        "n_layer": 36,
+        "n_kv_heads": 8,
+        "head_dim": 128
+      },
+      "ctx_default": 131072,
+      "files": [
+        {
+          "quant": "q4_k_m",
+          "repo": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF",
+          "file": "DeepSeek-R1-0528-Qwen3-8B-Q4_K_M.gguf",
+          "revision": "eb48357c179d34dbf515983f798dfb8752a0f261",
+          "size": 5027785216,
+          "sha256": "a86349a4180c4e6bb43f874c29c404fa2be3f90b15509bd6d86f697dba724ec1"
+        },
+        {
+          "quant": "q8_0",
+          "repo": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF",
+          "file": "DeepSeek-R1-0528-Qwen3-8B-Q8_0.gguf",
+          "revision": "eb48357c179d34dbf515983f798dfb8752a0f261",
+          "size": 8709519872,
+          "sha256": "8d6f3bdd8853aa5af98412f2d001c4cc4d33e1ffb85a8361963e79b5573f4856"
         }
       ]
     },
@@ -1566,6 +1632,39 @@
       ]
     },
     {
+      "id": "deepseek-r1-distill-qwen-14b",
+      "display": "DeepSeek R1 Distill Qwen 14B",
+      "publisher": "deepseek-ai",
+      "license": "mit",
+      "released": "2025-01-20",
+      "gated": false,
+      "params": 14770033664,
+      "arch": {
+        "n_layer": 48,
+        "n_kv_heads": 8,
+        "head_dim": 128
+      },
+      "ctx_default": 131072,
+      "files": [
+        {
+          "quant": "q4_k_m",
+          "repo": "bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF",
+          "file": "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
+          "revision": "9f5d77d401799416e0702290a691038b44012e0c",
+          "size": 8988110240,
+          "sha256": "0b319bd0572f2730bfe11cc751defe82045fad5085b4e60591ac2cd2d9633181"
+        },
+        {
+          "quant": "q8_0",
+          "repo": "bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF",
+          "file": "DeepSeek-R1-Distill-Qwen-14B-Q8_0.gguf",
+          "revision": "9f5d77d401799416e0702290a691038b44012e0c",
+          "size": 15701597600,
+          "sha256": "234bf54d16c772dc566325ffeadcb78b5a1d29b60e340da95d303da37ce33c13"
+        }
+      ]
+    },
+    {
       "id": "qwen2.5-14b-instruct",
       "display": "Qwen2.5 14B Instruct",
       "publisher": "Qwen",
@@ -1628,6 +1727,40 @@
           "revision": "d0a692ef765eefbf2fabb130b3cb2e8917e3d225",
           "size": 15701597632,
           "sha256": "8180f66e3458e298830cebe7c9e8a9bde0ae6511d399fd99d3385b64324ac85d"
+        }
+      ]
+    },
+    {
+      "id": "gpt-oss-20b",
+      "display": "gpt oss 20b",
+      "publisher": "openai",
+      "license": "apache-2.0",
+      "released": "2025-08-04",
+      "gated": false,
+      "params": 20914757184,
+      "active_params": 4193246784,
+      "arch": {
+        "n_layer": 24,
+        "n_kv_heads": 8,
+        "head_dim": 64
+      },
+      "ctx_default": 131072,
+      "files": [
+        {
+          "quant": "q4_k_m",
+          "repo": "unsloth/gpt-oss-20b-GGUF",
+          "file": "gpt-oss-20b-Q4_K_M.gguf",
+          "revision": "d449b42d93e1c2c7bda5312f5c25c8fb91dfa9b4",
+          "size": 11624759488,
+          "sha256": "c27536640e410032865dc68781d80a08b98f8db5e93575919af8ccc0568aeb4f"
+        },
+        {
+          "quant": "q8_0",
+          "repo": "unsloth/gpt-oss-20b-GGUF",
+          "file": "gpt-oss-20b-Q8_0.gguf",
+          "revision": "d449b42d93e1c2c7bda5312f5c25c8fb91dfa9b4",
+          "size": 12109567168,
+          "sha256": "bcd455d4034ec02f71a875b46cb17df44a97911d7258291973be4d21f98329f3"
         }
       ]
     },
@@ -1888,6 +2021,40 @@
       ]
     },
     {
+      "id": "glm-4.7-flash",
+      "display": "GLM 4.7 Flash",
+      "publisher": "zai-org",
+      "license": "mit",
+      "released": "2026-01-19",
+      "gated": false,
+      "params": 29943393920,
+      "active_params": 3330535040,
+      "arch": {
+        "n_layer": 47,
+        "n_kv_heads": 1,
+        "head_dim": 576
+      },
+      "ctx_default": 202752,
+      "files": [
+        {
+          "quant": "q4_k_m",
+          "repo": "unsloth/GLM-4.7-Flash-GGUF",
+          "file": "GLM-4.7-Flash-Q4_K_M.gguf",
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "size": 18312339808,
+          "sha256": "29837ed2c0fc5f51981adf8ac8083fcf80743c598381f13e9f06cbad0498b174"
+        },
+        {
+          "quant": "q8_0",
+          "repo": "ggml-org/GLM-4.7-Flash-GGUF",
+          "file": "GLM-4.7-Flash-Q8_0.gguf",
+          "revision": "7559e96b7e324ab405897dc2b91492b0f376ad4a",
+          "size": 31842799232,
+          "sha256": "35ad96a0d4efd05a99045adb13a18c21a5be858726d9c2c5773406cd25909fd3"
+        }
+      ]
+    },
+    {
       "id": "qwen3-30b-a3b",
       "display": "Qwen3 30B A3B",
       "publisher": "Qwen",
@@ -2085,6 +2252,39 @@
           "revision": "938a7432affaec9157f883a87164e2646ae17555",
           "size": 34817718912,
           "sha256": "2c50eb8aad05047dbf24fa014eb621adf552e14176cabe0c5db4ef38c91e2169"
+        }
+      ]
+    },
+    {
+      "id": "deepseek-r1-distill-qwen-32b",
+      "display": "DeepSeek R1 Distill Qwen 32B",
+      "publisher": "deepseek-ai",
+      "license": "mit",
+      "released": "2025-01-20",
+      "gated": false,
+      "params": 32763876352,
+      "arch": {
+        "n_layer": 64,
+        "n_kv_heads": 8,
+        "head_dim": 128
+      },
+      "ctx_default": 131072,
+      "files": [
+        {
+          "quant": "q4_k_m",
+          "repo": "bartowski/DeepSeek-R1-Distill-Qwen-32B-GGUF",
+          "file": "DeepSeek-R1-Distill-Qwen-32B-Q4_K_M.gguf",
+          "revision": "1dc8cf9ffa5dd333057ea1b09ccf4772d8726dec",
+          "size": 19851335840,
+          "sha256": "bed9b0f551f5b95bf9da5888a48f0f87c37ad6b72519c4cbd775f54ac0b9fc62"
+        },
+        {
+          "quant": "q8_0",
+          "repo": "bartowski/DeepSeek-R1-Distill-Qwen-32B-GGUF",
+          "file": "DeepSeek-R1-Distill-Qwen-32B-Q8_0.gguf",
+          "revision": "1dc8cf9ffa5dd333057ea1b09ccf4772d8726dec",
+          "size": 34820884352,
+          "sha256": "5b321bce035d98e61636e15cd468467e57dfaee4ea28acd42edd7edd1b6098d7"
         }
       ]
     },
