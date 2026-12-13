@@ -106,6 +106,7 @@ const EXCLUDED_TOKENS: &[&str] = &[
     "mmproj",
     "guard",
     "guardian",
+    "ocr",
 ];
 
 /// Parse an HF `/api/models?...&expand[]=...` list.
@@ -205,7 +206,10 @@ pub fn parse_base_info(json: &str) -> Result<BaseInfo, EstimateError> {
     })
 }
 
-/// The file in `files` for `quant` (single-file GGUF only).
+/// Filename tokens marking a draft model for speculative decoding.
+const DRAFT_TOKENS: &[&str] = &["eagle", "eagle3", "dspark", "draft", "mtp"];
+
+/// The file in `files` for `quant` (single-file GGUF only); draft models for speculative decoding share the repo, so they are skipped.
 fn file_for_quant(files: &[String], quant: Quant) -> Option<&String> {
     let tail = format!("{}.gguf", quant.as_str());
     files.iter().find(|name| {
@@ -213,6 +217,9 @@ fn file_for_quant(files: &[String], quant: Quant) -> Option<&String> {
         !lower.contains("-of-")
             && lower.ends_with(&tail)
             && lower[..lower.len() - tail.len()].ends_with(['-', '_', '.'])
+            && !lower
+                .split(['-', '_', '.', '/'])
+                .any(|token| DRAFT_TOKENS.contains(&token))
     })
 }
 
@@ -505,6 +512,37 @@ mod tests {
                 named("Qwen/guardian-GGUF", "Qwen/granite-guardian-3.3-8b"),
                 named("Qwen/omni-GGUF", "Qwen/Qwen3-Omni-30B-A3B-Instruct"),
             ],
+        );
+        assert!(models.is_empty(), "{models:?}");
+    }
+
+    #[test]
+    fn file_for_quant_skips_speculative_draft_files() {
+        let files = vec![
+            "eagle3-gpt-oss-20b-Q8_0.gguf".to_string(),
+            "gpt-oss-20b-Q8_0.gguf".to_string(),
+        ];
+        assert_eq!(
+            file_for_quant(&files, Quant::Q8_0).map(String::as_str),
+            Some("gpt-oss-20b-Q8_0.gguf")
+        );
+        let files = vec!["eagle3-gpt-oss-120b-Q8_0.gguf".to_string()];
+        assert_eq!(file_for_quant(&files, Quant::Q8_0), None);
+        let files = vec!["dspark-DeepSeek-V4-Flash-0731-Q8_0.gguf".to_string()];
+        assert_eq!(file_for_quant(&files, Quant::Q8_0), None);
+    }
+
+    #[test]
+    fn skips_ocr_base_models() {
+        let mut config = config();
+        config.base_orgs.push("zai-org".into());
+        let models = select(
+            &config,
+            &[listed(
+                "unsloth/GLM-OCR-GGUF",
+                "zai-org/GLM-OCR",
+                &["GLM-OCR-Q4_K_M.gguf"],
+            )],
         );
         assert!(models.is_empty(), "{models:?}");
     }
