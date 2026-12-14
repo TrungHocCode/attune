@@ -1,6 +1,6 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-12-13T17:54:24Z",
+  "generated_at": "2026-12-14T19:28:56Z",
   "llama_cpp": {
     "tag": "b12845",
     "assets": [
@@ -1496,39 +1496,6 @@
           "revision": "130829b9f34ea491d33c58e436479c27175a2c82",
           "size": 10096444096,
           "sha256": "87551e7ef3f944800db462d7cad764c363b0e8d8aee3a4a0305a5dfe0c7fb83d"
-        }
-      ]
-    },
-    {
-      "id": "mistral-nemo-instruct-2407",
-      "display": "Mistral Nemo Instruct 2407",
-      "publisher": "mistralai",
-      "license": "apache-2.0",
-      "released": "2024-07-17",
-      "gated": false,
-      "params": 12247782400,
-      "arch": {
-        "n_layer": 40,
-        "n_kv_heads": 8,
-        "head_dim": 128
-      },
-      "ctx_default": 1024000,
-      "files": [
-        {
-          "quant": "q4_k_m",
-          "repo": "bartowski/Mistral-Nemo-Instruct-2407-GGUF",
-          "file": "Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
-          "revision": "a2dd64a0a76ea1bdb2bb6ab6fa5496b003c7c908",
-          "size": 7477208192,
-          "sha256": "7c1a10d202d8788dbe5628dc962254d10654c853cae6aaeca0618f05490d4a46"
-        },
-        {
-          "quant": "q8_0",
-          "repo": "bartowski/Mistral-Nemo-Instruct-2407-GGUF",
-          "file": "Mistral-Nemo-Instruct-2407-Q8_0.gguf",
-          "revision": "a2dd64a0a76ea1bdb2bb6ab6fa5496b003c7c908",
-          "size": 13022372992,
-          "sha256": "7985eab9b84d7d514253a53f372095d51f941f84a62cadaa0ccf6e1b3fbef494"
         }
       ]
     },
