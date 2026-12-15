@@ -1,6 +1,6 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-12-14T19:28:56Z",
+  "generated_at": "2026-12-15T23:17:34Z",
   "llama_cpp": {
     "tag": "b12845",
     "assets": [
@@ -1232,6 +1232,39 @@
           "revision": "13fb94bfda8c8cf22497dc57b78f391a9acb426a",
           "size": 8098525184,
           "sha256": "b36a4e1c3ddf2ba6fd5501b926128e5fc6430881caaff07e9629bd18f06f685f"
+        }
+      ]
+    },
+    {
+      "id": "deepseek-r1-distill-llama-8b",
+      "display": "DeepSeek R1 Distill Llama 8B",
+      "publisher": "deepseek-ai",
+      "license": "mit",
+      "released": "2025-01-20",
+      "gated": false,
+      "params": 8030261312,
+      "arch": {
+        "n_layer": 32,
+        "n_kv_heads": 8,
+        "head_dim": 128
+      },
+      "ctx_default": 131072,
+      "files": [
+        {
+          "quant": "q4_k_m",
+          "repo": "unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF",
+          "file": "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
+          "revision": "615f8936e16dfde29dcc00be71145d4d5ce8ed53",
+          "size": 4920737216,
+          "sha256": "0addb1339a82385bcd973186cd80d18dcc71885d45eabd899781a118d03827d9"
+        },
+        {
+          "quant": "q8_0",
+          "repo": "unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF",
+          "file": "DeepSeek-R1-Distill-Llama-8B-Q8_0.gguf",
+          "revision": "615f8936e16dfde29dcc00be71145d4d5ce8ed53",
+          "size": 8540773088,
+          "sha256": "8c6e3924d662d3f24a96b228a5c317510c27e91c587e71e78877ed18a875ec82"
         }
       ]
     },
