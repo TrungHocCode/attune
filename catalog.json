@@ -1,6 +1,6 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-12-22T10:22:53Z",
+  "generated_at": "2026-12-23T10:14:33Z",
   "llama_cpp": {
     "tag": "b12845",
     "assets": [
@@ -1529,6 +1529,39 @@
           "revision": "130829b9f34ea491d33c58e436479c27175a2c82",
           "size": 10096444096,
           "sha256": "87551e7ef3f944800db462d7cad764c363b0e8d8aee3a4a0305a5dfe0c7fb83d"
+        }
+      ]
+    },
+    {
+      "id": "glm-4.6v-flash",
+      "display": "GLM 4.6V Flash",
+      "publisher": "zai-org",
+      "license": "mit",
+      "released": "2025-12-07",
+      "gated": false,
+      "params": 9400279040,
+      "arch": {
+        "n_layer": 40,
+        "n_kv_heads": 2,
+        "head_dim": 128
+      },
+      "ctx_default": 131072,
+      "files": [
+        {
+          "quant": "q4_k_m",
+          "repo": "ggml-org/GLM-4.6V-Flash-GGUF",
+          "file": "GLM-4.6V-Flash-Q4_K_M.gguf",
+          "revision": "8166025cb5d128bdeec59e03d624e5bf07295139",
+          "size": 6166577888,
+          "sha256": "10910372ab8a31a11b46d34cc54b1e8ff275e893c3d8787008497d000ac0e4e6"
+        },
+        {
+          "quant": "q8_0",
+          "repo": "ggml-org/GLM-4.6V-Flash-GGUF",
+          "file": "GLM-4.6V-Flash-Q8_0.gguf",
+          "revision": "8166025cb5d128bdeec59e03d624e5bf07295139",
+          "size": 9999614816,
+          "sha256": "0ef55fddc7ae35b64b795e35ec3c2230266bb9448dfed0e45f6f55e0398ed97c"
         }
       ]
     },
