@@ -1,6 +1,6 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-12-23T10:14:33Z",
+  "generated_at": "2026-12-24T10:32:21Z",
   "llama_cpp": {
     "tag": "b12845",
     "assets": [
@@ -1847,11 +1847,11 @@
       "files": [
         {
           "quant": "q4_k_m",
-          "repo": "bartowski/mistralai_Devstral-Small-2-24B-Instruct-2512-GGUF",
-          "file": "mistralai_Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf",
-          "revision": "027695770ae1de77c2f6fb19f8e1ba9d65fcd15d",
-          "size": 14334438272,
-          "sha256": "bfd11c8679c6b81eb43763505465d7dcfa72e460ab1c220ecc235a3efadd7f7f"
+          "repo": "unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF",
+          "file": "Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf",
+          "revision": "6e458b8add42681bfd023de5eab93637694aaf82",
+          "size": 14334446752,
+          "sha256": "d14ba9edee1bb4c4996a726deb81e49ae81800a3216f0774634238c380aee496"
         },
         {
           "quant": "q8_0",
