@@ -1,6 +1,6 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-12-25T10:42:50Z",
+  "generated_at": "2026-12-26T10:10:16Z",
   "llama_cpp": {
     "tag": "b12845",
     "assets": [
@@ -1508,6 +1508,39 @@
       ]
     },
     {
+      "id": "autoglm-phone-9b",
+      "display": "AutoGLM Phone 9B",
+      "publisher": "zai-org",
+      "license": "mit",
+      "released": "2025-12-08",
+      "gated": false,
+      "params": 9400279040,
+      "arch": {
+        "n_layer": 40,
+        "n_kv_heads": 2,
+        "head_dim": 128
+      },
+      "ctx_default": 65536,
+      "files": [
+        {
+          "quant": "q4_k_m",
+          "repo": "ggml-org/AutoGLM-Phone-9B-GGUF",
+          "file": "AutoGLM-Phone-9B-Q4_K_M.gguf",
+          "revision": "64a2b42ed44e6b6ed44756167ffe10d8837f68dd",
+          "size": 6166574816,
+          "sha256": "004fd25079bfce8caa7363df20c20af820432e1dd55d22a2b0e728e79223e77a"
+        },
+        {
+          "quant": "q8_0",
+          "repo": "ggml-org/AutoGLM-Phone-9B-GGUF",
+          "file": "mmproj-AutoGLM-Phone-9B-Q8_0.gguf",
+          "revision": "64a2b42ed44e6b6ed44756167ffe10d8837f68dd",
+          "size": 980055840,
+          "sha256": "454dd441c925c1a81c984204bb9d54feef0ef07b789c6fe1118099014ba2727d"
+        }
+      ]
+    },
+    {
       "id": "glm-4.6v-flash",
       "display": "GLM 4.6V Flash",
       "publisher": "zai-org",
@@ -2087,11 +2120,11 @@
         },
         {
           "quant": "q8_0",
-          "repo": "ggml-org/GLM-4.7-Flash-GGUF",
+          "repo": "unsloth/GLM-4.7-Flash-GGUF",
           "file": "GLM-4.7-Flash-Q8_0.gguf",
-          "revision": "7559e96b7e324ab405897dc2b91492b0f376ad4a",
-          "size": 31842799232,
-          "sha256": "35ad96a0d4efd05a99045adb13a18c21a5be858726d9c2c5773406cd25909fd3"
+          "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+          "size": 31842799968,
+          "sha256": "8c0922b03326932a40315ce92bbee01cc836ad18664268019143c898bdd7dd0b"
         }
       ]
     },
