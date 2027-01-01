@@ -1,6 +1,6 @@
 {
   "schema": "attune-catalog/1",
-  "generated_at": "2026-12-31T11:06:44Z",
+  "generated_at": "2027-01-01T11:14:22Z",
   "llama_cpp": {
     "tag": "b12845",
     "assets": [
@@ -1896,11 +1896,11 @@
         },
         {
           "quant": "q8_0",
-          "repo": "ggml-org/Devstral-Small-2-24B-Instruct-2512-GGUF",
+          "repo": "unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF",
           "file": "Devstral-Small-2-24B-Instruct-2512-Q8_0.gguf",
-          "revision": "f7fe27c29bbd52ba0073ccbfe7beefd4de35dd6d",
-          "size": 25055308352,
-          "sha256": "3c191981f6d5f1273f98ed716ae4478c054ac99de3e218a9ad3117cd41f50759"
+          "revision": "6e458b8add42681bfd023de5eab93637694aaf82",
+          "size": 25055317152,
+          "sha256": "0760502e9228234f6cfa843f8870b8fc91c46a13664cf766c639229cccc80866"
         }
       ]
     },
